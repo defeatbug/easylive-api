@@ -81,7 +81,7 @@ func TestRemoveSkipsRoomRejoinedDuringRace(t *testing.T) {
 	// ① 真为空：应当被回收
 	emptyRoom := newTestRoom("room-empty", m)
 	m.rooms[emptyRoom.ID] = emptyRoom
-	m.remove(emptyRoom.ID)
+	m.remove(emptyRoom)
 	if _, ok := m.Get(emptyRoom.ID); ok {
 		t.Fatal("空房间应当被回收")
 	}
@@ -93,7 +93,7 @@ func TestRemoveSkipsRoomRejoinedDuringRace(t *testing.T) {
 	busyRoom.participants[p.ID] = p
 	m.rooms[busyRoom.ID] = busyRoom
 
-	m.remove(busyRoom.ID)
+	m.remove(busyRoom)
 	if _, ok := m.Get(busyRoom.ID); !ok {
 		t.Fatal("期间有人加入的房间不应被回收（否则房间变成孤儿）")
 	}
@@ -166,4 +166,66 @@ func TestLeaveEmitsTrackEvent(t *testing.T) {
 	if len(events) != 1 || events[0] != "t-hook=removed" {
 		t.Fatalf("离会时应为每条下线轨道触发一次 removed 钩子，实际 %v", events)
 	}
+}
+
+// 先拿到旧对象，最后一人离会后才真正 Join。旧引用不能吸收新成员或删除同名新房间。
+func TestJoinAfterRoomRemoval(t *testing.T) {
+	m := NewManager(nil, 1, time.Second)
+	old, err := m.Join("reuse", NewParticipant("first", "first", nil, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := m.GetOrCreate(old.ID)
+	old.Leave("first")
+	next := NewParticipant("next", "next", nil, nil)
+	if err := pending.Join(next); err != errRoomRemoved || next.roomRef() != nil {
+		t.Fatalf("stale join: err=%v room=%p", err, next.roomRef())
+	}
+	fresh := m.GetOrCreate(old.ID)
+	m.remove(old)
+	room, err := m.Join(old.ID, next)
+	if err != nil || room != fresh || room == old || next.roomRef() != room {
+		t.Fatalf("rejoin: room=%p want=%p err=%v", room, fresh, err)
+	}
+	if _, err := m.Join(old.ID, NewParticipant("extra", "extra", nil, nil)); err == nil {
+		t.Fatal("room capacity ignored")
+	}
+	room.Leave(next.ID)
+}
+
+func TestJoinDuringRoomCleanup(t *testing.T) {
+	m := NewManager(nil, 8, time.Second)
+	started, finish := make(chan struct{}), make(chan struct{})
+	m.OnRoomRemoved(func(id string) {
+		close(started)
+		<-finish
+	})
+	old := m.GetOrCreate("reuse")
+	go m.remove(old)
+	<-started
+	joined := make(chan *Room, 1)
+	go func() {
+		room, _ := m.Join(old.ID, NewParticipant("next", "next", nil, nil))
+		joined <- room
+	}()
+	select {
+	case <-joined:
+		close(finish)
+		t.Fatal("new room opened before cleanup finished")
+	case <-time.After(20 * time.Millisecond):
+	}
+	other := m.GetOrCreate("other")
+	m.OnRoomRemoved(nil)
+	close(finish)
+	select {
+	case r := <-joined:
+		got, ok := m.Get(old.ID)
+		if !ok || r == nil || r == old || r != got {
+			t.Fatal("new room not registered")
+		}
+		r.Leave("next")
+	case <-time.After(time.Second):
+		t.Fatal("join stuck after cleanup")
+	}
+	m.remove(other)
 }

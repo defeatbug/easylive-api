@@ -18,8 +18,7 @@ func TestOnRoomRemovedFires(t *testing.T) {
 	got := make(chan string, 1)
 	m.OnRoomRemoved(func(roomID string) { got <- roomID })
 
-	m.GetOrCreate("room-gone")
-	m.remove("room-gone")
+	m.remove(m.GetOrCreate("room-gone"))
 
 	select {
 	case id := <-got:
@@ -35,7 +34,7 @@ func TestOnRoomRemovedFires(t *testing.T) {
 
 	// 没注册回调时也不能 panic（remove 是内部路径，任何房间离开都会走到）
 	m2 := NewManager(nil, 8, time.Second)
-	m2.remove("nobody-home")
+	m2.remove(m2.GetOrCreate("nobody-home"))
 }
 
 // TestConcurrentStatsAndState 是对锁序的冒烟压测：Stats（manager → room）与
@@ -70,8 +69,7 @@ func TestConcurrentStatsAndState(t *testing.T) {
 	// 写：建房 / 回收（带唯一 ID，避免互相踩同一条 speakerStop）
 	run(func(i int) {
 		id := "room-lock-w"
-		m.GetOrCreate(id)
-		m.remove(id)
+		m.remove(m.GetOrCreate(id))
 	})
 
 	go func() { wg.Wait(); close(done) }()
@@ -83,7 +81,7 @@ func TestConcurrentStatsAndState(t *testing.T) {
 
 	// 收尾：把仍在的房间回收掉（停采样协程）
 	for _, id := range m.RoomIDs() {
-		m.remove(id)
+		m.remove(m.GetOrCreate(id))
 	}
 	_, _, _ = m.Stats()
 }

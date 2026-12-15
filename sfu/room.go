@@ -38,9 +38,12 @@ type Manager struct {
 
 	mu    sync.RWMutex
 	rooms map[string]*Room
+	// 录制和 AI 的收尾按房间号执行。同名新房间须等旧实例收尾完成。
+	retiring map[string]chan struct{}
 }
 
 // OnRoomRemoved 注册"房间被回收"的回调。传 nil 取消注册。
+// 回调返回前同 ID 的创建会等待，请勿在回调里同步重建该房间。
 //
 // 为什么需要它：房间对象是 sfu 私有的，上层（signaling/ai）拿不到"这个房间没了"的
 // 事件，只能靠客户端消息猜。AI 总结会话因此曾经在房间回收后继续挂着——协程空转，
@@ -199,6 +202,12 @@ func (m *Manager) GetOrCreate(roomID string) *Room {
 	}
 
 	m.mu.Lock()
+	for m.retiring[roomID] != nil {
+		done := m.retiring[roomID]
+		m.mu.Unlock()
+		<-done
+		m.mu.Lock()
+	}
 	defer m.mu.Unlock()
 	if r, ok := m.rooms[roomID]; ok { // double check
 		return r
@@ -207,6 +216,22 @@ func (m *Manager) GetOrCreate(roomID string) *Room {
 	m.rooms[roomID] = r
 	log.Printf("sfu: 创建房间 room=%s（当前房间数 %d）", roomID, len(m.rooms))
 	return r
+}
+
+var errRoomRemoved = fmt.Errorf("房间已回收")
+
+// Join 在取房间和实际入会之间遇到回收时，重新获取当前实例。满员等业务错误直接返回。
+func (m *Manager) Join(roomID string, p *Participant) (*Room, error) {
+	for {
+		r := m.GetOrCreate(roomID)
+		if err := r.Join(p); err != nil {
+			if err == errRoomRemoved {
+				continue
+			}
+			return nil, err
+		}
+		return r, nil
+	}
 }
 
 func (m *Manager) Get(roomID string) (*Room, bool) {
@@ -220,10 +245,10 @@ func (m *Manager) Get(roomID string) (*Room, bool) {
 func (m *Manager) Engine() *Engine { return m.engine }
 
 // remove 由 Room 在最后一个参与者离开时调用。
-func (m *Manager) remove(roomID string) {
+func (m *Manager) remove(r *Room) {
+	roomID := r.ID
 	m.mu.Lock()
-	r, ok := m.rooms[roomID]
-	if !ok {
+	if m.rooms[roomID] != r {
 		m.mu.Unlock()
 		return
 	}
@@ -237,7 +262,12 @@ func (m *Manager) remove(roomID string) {
 	r.mu.Lock()
 	empty := len(r.participants) == 0
 	if empty {
+		r.removed = true
 		delete(m.rooms, roomID)
+		if m.retiring == nil {
+			m.retiring = make(map[string]chan struct{})
+		}
+		m.retiring[roomID] = make(chan struct{})
 		close(r.speakerStop) // 回收房间时停掉采样协程，避免泄漏
 	}
 	r.mu.Unlock()
@@ -247,6 +277,12 @@ func (m *Manager) remove(roomID string) {
 		log.Printf("sfu: 空房回收放弃 room=%s（期间有人重新加入，房间保留）", roomID)
 		return
 	}
+	defer func() {
+		m.mu.Lock()
+		close(m.retiring[roomID])
+		delete(m.retiring, roomID)
+		m.mu.Unlock()
+	}()
 	log.Printf("sfu: 回收空房间 room=%s（当前房间数 %d）", roomID, n)
 
 	// 房间没了就没人可录：**自动收尾这个房间**的会话。
@@ -476,6 +512,7 @@ type Room struct {
 	manager   *Manager
 
 	mu            sync.RWMutex
+	removed       bool // 在 r.mu 内与 Join 互斥，旧引用不能再次接收参与者
 	participants  map[string]*Participant
 	tracks        map[string]*PublishedTrack
 	subscriptions map[string]map[string]bool // participantID -> trackID 集合
@@ -557,7 +594,6 @@ func (r *Room) PublishAgentTrack() (*PublishedTrack, error) {
 		r.mu.Unlock()
 		return t, nil
 	}
-	// SSRC 由服务端选：订阅端 PLI 按 SSRC 查表，虚拟轨同样适用（trackBySSRC 映射）。
 	// 用 crypto 强随机避免与真实轨道碰撞（概率可忽略，但零成本）。
 	var ssrcBuf [4]byte
 	if _, err := rand.Read(ssrcBuf[:]); err != nil {
@@ -579,7 +615,6 @@ func (r *Room) PublishAgentTrack() (*PublishedTrack, error) {
 		r.mu.Unlock()
 		return nil, err
 	}
-	rememberSSRC(ssrc, track)
 	track.onEnd = r.onTrackEnded
 	r.tracks[track.info.ID] = track
 	r.agentTrack = track // 幂等复用的锚点
@@ -762,6 +797,10 @@ func (r *Room) counts() (participants, tracks int) {
 // Join 把参与者加入房间，并向房间内其他人广播 participant_joined。
 func (r *Room) Join(p *Participant) error {
 	r.mu.Lock()
+	if r.removed {
+		r.mu.Unlock()
+		return errRoomRemoved
+	}
 	if len(r.participants) >= r.maxParticipants() {
 		r.mu.Unlock()
 		// 提示里点明"含重连中的参与者"：断线宽限期内的身份仍然占位，
@@ -968,7 +1007,7 @@ func (r *Room) finishLeave(participantID string, p *Participant, removed []*Publ
 	log.Printf("sfu: 参与者离会 room=%s participant=%s 剩余 %d 人", r.ID, participantID, len(others))
 
 	if empty {
-		r.manager.remove(r.ID)
+		r.manager.remove(r)
 	}
 }
 

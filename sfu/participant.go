@@ -22,6 +22,7 @@ type Notifier interface {
 
 // subSender 记录一条订阅在 sub 连接上的发送器及其归属轨道。
 type subSender struct {
+	ssrc   atomic.Uint32 // Pion 为这条订阅实际绑定的出向 SSRC
 	sender *webrtc.RTPSender
 	track  *PublishedTrack // 所属发布轨道（退订时维护 subscribers 计数）
 	bound  atomic.Bool     // onBind 是否已触发（计数是否加过 1）
@@ -449,7 +450,8 @@ func (p *Participant) Subscribe(track *PublishedTrack) (string, error) {
 
 	// 包一层，让"绑定失败"这类静默故障显式可见（见 tracklocal.go 的说明）
 	st := &subSender{track: track}
-	sender, err := pc.AddTrack(wrapTrackLocal(track.Local(), track.info.ID, func() {
+	sender, err := pc.AddTrack(wrapTrackLocal(track.Local(), track.info.ID, func(ssrc uint32) {
+		st.ssrc.Store(ssrc)
 		track.subscribers.Add(1)
 		st.bound.Store(true)
 	}))
@@ -460,9 +462,7 @@ func (p *Participant) Subscribe(track *PublishedTrack) (string, error) {
 	p.mu.Lock()
 	p.subSenders[track.info.ID] = st
 	p.mu.Unlock()
-	// 订阅端：必须持续读 RTCP（否则 Pion 内部管道阻塞）。
-	// PLI/FIR 的转发由全局拦截器 keyframeForwarder 负责（按 SSRC 查表），这里只排空。
-	safeGo("rtcp-sender/"+p.ID, func() { drainRTCP(sender) })
+	safeGo("rtcp-sender/"+p.ID, st.drainRTCP)
 
 	// 新订阅者需要立刻拿到关键帧，否则会黑屏到发布者下一个自然关键帧；
 	// 若轨道当前一个包都没有（屏幕画面静止等），NudgeKeyframe 会持续催几次。

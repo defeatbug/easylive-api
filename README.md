@@ -403,11 +403,9 @@ ffmpeg -i <camera>.ivf -i <microphone>.ogg -c copy -shortest out.webm
 
 ### 功能缺口
 
-- [ ] **GOP 缓存**：新订阅者上线时向发布者发 PLI 要关键帧（`sfu/track.go` 的 `keyframeForwarder`），
-      首帧要多等一个 RTT + 一个 GOP。服务端**不缓存**关键帧（`sfu/` 里没有任何 GOP 相关代码），
-      这是"只转发、不解析"的直接代价。
-- [ ] **关键帧请求没有合并 / 限频**：`keyframeForwarder` 按 SSRC 原样转发每一条 PLI/FIR；
-      多个订阅者同时上线或同时丢包时，发布者会收到多条重复请求（论文里的消融项也在这里）。
+- [ ] **GOP 缓存**：服务端不缓存关键帧，新订阅者需要等待发布端返回首个可解码的关键帧。
+      `sfu/track.go` 按每条订阅绑定的出向 SSRC 处理 PLI/FIR，向对应的发布者请求关键帧。
+      订阅端反馈按发布轨道限频，最小间隔为 400 ms。
 - [ ] **NACK 抑制**：只用了 Pion 默认拦截器（NACK responder / RTCP Report / TWCC），
       没有按轨道做重传抑制或聚合。
 - [ ] **simulcast / 自适应码率**：每位发布者只有一路码流，弱网订阅者只能整路丢帧，无法按人降层。

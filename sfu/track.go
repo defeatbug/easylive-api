@@ -9,7 +9,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/pion/interceptor"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/sdp/v3"
@@ -106,13 +105,6 @@ type PublishedTrack struct {
 	// 不限流的话 N 个订阅者能把发布端逼成"一直在编关键帧"——关键帧体积远大于普通帧，
 	// 结果是为了救一个人把所有人的画质都拖下去。
 	lastPLINs atomic.Int64
-	// rememberSSRCO 保证 SSRC 只登记一次
-	rememberSSRCO sync.Once
-	// registerLocalSSRCO 保证出向 SSRC 只登记一次
-	registerLocalSSRCO sync.Once
-	// outSSRC 是我们转发给订阅者的流的 SSRC（从写出的包头上取，注销时要清）
-	outSSRC atomic.Uint32
-
 	// 音频电平（活跃说话人检测用）。float64 拆成位存进 atomic，避免给热路径加锁。
 	audioLevelExtID uint8
 	audioLevelBits  atomic.Uint64
@@ -377,22 +369,8 @@ func (t *PublishedTrack) Pump() {
 	}()
 
 	for {
-		// SSRC 在这里才可知：订阅端的 PLI/FIR 只带 SSRC，必须能据此找回这条轨道
-		t.rememberSSRCO.Do(func() {
-			// 登记发布者远端的 SSRC：我们发给发布者的 PLI 用它。
-			// 注明：订阅端 PLI 里的 SSRC 在 Pion v4.2 下与它相同（见下面 WriteRTP 处的实测说明），
-			// 但那属于实现细节；出向 SSRC 会被单独、显式地登记，不依赖这个巧合。
-			remoteSSRC := uint32(t.remote.SSRC())
-			rememberSSRC(remoteSSRC, t)
-			log.Printf("sfu: 登记远端 SSRC=%d → track=%s", remoteSSRC, t.info.ID)
-		})
 		pkt, _, err := t.remote.ReadRTP()
 		if err != nil {
-			// 读循环结束 = 这条轨道不再有数据：把两个映射都清掉，避免查表拿到死轨道
-			forgetSSRC(uint32(t.remote.SSRC()))
-			if ssrc := t.outSSRC.Load(); ssrc != 0 {
-				forgetSSRC(ssrc)
-			}
 			return // 发布者取消发布、连接关闭或出错
 		}
 		t.packets.Add(1)
@@ -446,22 +424,6 @@ func (t *PublishedTrack) Pump() {
 
 		// TrackLocalStaticRTP 会把包写给所有绑定的订阅者连接；没有订阅者时直接丢弃。
 		writeErr := t.local.WriteRTP(pkt)
-		if writeErr == nil {
-			// 出向 SSRC 从写出的包头取（该类型没有导出 SSRC 的取值接口）。
-			//
-			// 实测结论（不是推测）：Pion v4.2 的 TrackLocalStaticRTP.WriteRTP 对**已经有
-			// SSRC** 的包会原样保留，所以这里取到的值与发布者的远端 SSRC 相同——
-			// 日志里 remote 与 out 两个值一模一样就是这么来的。
-			// 仍然显式登记它，是为了把"订阅端 PLI 里带的到底是哪个 SSRC"这条不变量钉住：
-			// 一旦将来换实现/升级改动成"出向重新分配 SSRC"，这里就是唯一正确的取值点，
-			// 而不是靠"两个值恰好相等"这个巧合。
-			t.registerLocalSSRCO.Do(func() {
-				ssrc := pkt.Header.SSRC
-				t.outSSRC.Store(ssrc)
-				rememberSSRC(ssrc, t)
-				log.Printf("sfu: 登记出向 SSRC=%d → track=%s（订阅端 PLI 带的是它）", ssrc, t.info.ID)
-			})
-		}
 		if writeErr != nil {
 			// 注意：写入失败通常只是某个订阅者的 SRTP 尚未就绪（Pion 在未就绪时静默丢包），
 			// 绝不能因此退出循环——那会让这条轨道对所有人永久失效。
@@ -489,53 +451,47 @@ func drainReceiverRTCP(r *webrtc.RTPReceiver) {
 	}
 }
 
-// drainRTCP 必须持续读取发送者的 RTCP，否则 Pion 内部管道会阻塞。
-func drainRTCP(sender *webrtc.RTPSender) {
+// 每个订阅 sender 读取自己的反馈。Pion 在写包时为每个订阅者重写 SSRC，
+// 发布端原始包头上的 SSRC 不能用来查找订阅者的 PLI。
+func (st *subSender) drainRTCP() {
 	buf := make([]byte, 1500)
 	for {
-		if _, _, err := sender.Read(buf); err != nil {
+		n, _, err := st.sender.Read(buf)
+		if err != nil {
 			return
+		}
+		if st.track.info.Kind == protocol.KindVideo {
+			st.forwardKeyframeRequest(buf[:n])
 		}
 	}
 }
 
-// trackBySSRC 把 RTP 的 SSRC 映射到发布轨道。
-//
-// 为什么需要进程级映射：浏览器发来的 PLI/FIR 里**只有 SSRC**，而 RTCP 拦截器是挂在
-// PeerConnection 上的（一个订阅端 PC 可能同时收好几个人的画面），拦截器自身不知道
-// 这条 PLI 对应哪一路轨道。用 SSRC 查表是最直接的解法，也让拦截器保持为
-// "RTCP 字节的纯函数"，不必给每条 PC 单独组装 API 与拦截器链。
-var trackBySSRC sync.Map // uint32 -> *PublishedTrack
-
-func rememberSSRC(ssrc uint32, t *PublishedTrack) {
-	if ssrc != 0 {
-		trackBySSRC.Store(ssrc, t)
+func (st *subSender) forwardKeyframeRequest(data []byte) {
+	ssrc := st.ssrc.Load()
+	if ssrc == 0 {
+		return
 	}
-}
-
-func forgetSSRC(ssrc uint32) {
-	if ssrc != 0 {
-		trackBySSRC.Delete(ssrc)
+	packets, ok := unmarshalRTCP(data)
+	if !ok {
+		return
 	}
-}
-
-// keyframeForwarder 是一个 RTCP 拦截器：观察订阅端发来的 PLI/FIR，转发给对应的发布者。
-//
-// 这是弱网下恢复画面最快的路径：浏览器一旦丢包/解码失败就会发 PLI（或 FIR），
-// 以前订阅端的 RTCP 只是被排空——PLI 直接丢掉，只能等发布者下一个自然关键帧，
-// 表现为"卡住好几秒"。转发后从丢包到恢复只需一个 RTT 量级。
-//
-// 它实现 interceptor.RTCPReader 包装：只观察，不改写、不吞包。
-type keyframeForwarder struct {
-	interceptor.NoOp
-}
-
-// keyframeForwarderFactory 是拦截器注册所需的工厂：为每条 PeerConnection 造一个实例。
-type keyframeForwarderFactory struct{}
-
-func (keyframeForwarderFactory) NewInterceptor(string) (interceptor.Interceptor, error) {
-	// 必须是**指针**：内嵌的 interceptor.NoOp 方法都是指针接收者
-	return &keyframeForwarder{}, nil
+	for _, packet := range packets {
+		switch p := packet.(type) {
+		case *rtcp.PictureLossIndication:
+			if p.MediaSSRC == ssrc {
+				st.track.RequestKeyframeThrottled()
+				return
+			}
+		case *rtcp.FullIntraRequest:
+			// FIR 的 MediaSSRC 通常为 0，目标流在 FCI 列表中。
+			for _, entry := range p.FIR {
+				if entry.SSRC == ssrc {
+					st.track.RequestKeyframeThrottled()
+					return
+				}
+			}
+		}
+	}
 }
 
 // rtcpMalformed 统计被丢弃的畸形 RTCP（观测用：出现异常增长说明有客户端在发垃圾）。
@@ -562,36 +518,4 @@ func unmarshalRTCP(b []byte) (pkts []rtcp.Packet, ok bool) {
 		return nil, false
 	}
 	return parsed, true
-}
-
-func (keyframeForwarder) BindRTCPReader(reader interceptor.RTCPReader) interceptor.RTCPReader {
-	return interceptor.RTCPReaderFunc(func(b []byte, a interceptor.Attributes) (int, interceptor.Attributes, error) {
-		n, attr, err := reader.Read(b, a)
-		if err != nil || n <= 0 {
-			return n, attr, err
-		}
-		pkts, ok := unmarshalRTCP(b[:n])
-		if !ok {
-			return n, attr, err // 畸形 RTCP：照常放行
-		}
-		for _, pkt := range pkts {
-			var ssrc uint32
-			switch p := pkt.(type) {
-			case *rtcp.PictureLossIndication:
-				ssrc = p.MediaSSRC
-			case *rtcp.FullIntraRequest:
-				ssrc = p.MediaSSRC
-			default:
-				continue
-			}
-			v, ok := trackBySSRC.Load(ssrc)
-			if !ok {
-				continue
-			}
-			if t, ok := v.(*PublishedTrack); ok && t.RequestKeyframeThrottled() {
-				log.Printf("sfu: 订阅端请求关键帧 → 已转发给发布者 track=%s ssrc=%d", t.info.ID, ssrc)
-			}
-		}
-		return n, attr, err
-	})
 }

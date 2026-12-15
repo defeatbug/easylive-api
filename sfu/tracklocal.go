@@ -17,10 +17,10 @@ type bindLoggingTrackLocal struct {
 	webrtc.TrackLocal
 	label string
 	// onBind 在绑定成功时回调（用于统计真实订阅者数量）
-	onBind func()
+	onBind func(uint32)
 }
 
-func wrapTrackLocal(t webrtc.TrackLocal, label string, onBind func()) webrtc.TrackLocal {
+func wrapTrackLocal(t webrtc.TrackLocal, label string, onBind func(uint32)) webrtc.TrackLocal {
 	return &bindLoggingTrackLocal{TrackLocal: t, label: label, onBind: onBind}
 }
 
@@ -39,7 +39,7 @@ func (b *bindLoggingTrackLocal) Bind(ctx webrtc.TrackLocalContext) (webrtc.RTPCo
 		b.label, ctx.ID(), ctx.SSRC(), params.PayloadType, params.MimeType)
 	// 绑定成功 = 多了一个真正收得到流的订阅者。这个数字以前在服务端不可见。
 	if b.onBind != nil {
-		b.onBind()
+		b.onBind(uint32(ctx.SSRC()))
 	}
 	return params, nil
 }

@@ -2,12 +2,10 @@ package sfu
 
 import (
 	"testing"
-
-	"github.com/pion/interceptor"
+	"time"
 
 	"easylive-api/protocol"
 	"github.com/pion/rtcp"
-	"time"
 )
 
 // TestRequestKeyframeThrottle 验证"订阅端要求关键帧"的限流。
@@ -48,75 +46,35 @@ func TestRequestKeyframeThrottle(t *testing.T) {
 	}
 }
 
-// TestRememberSSRC 验证 SSRC 查表的新增/删除（PLI 只带 SSRC，靠它找回轨道）。
-func TestRememberSSRC(t *testing.T) {
-	tr := &PublishedTrack{}
-	rememberSSRC(12345, tr)
-	v, ok := trackBySSRC.Load(uint32(12345))
-	if !ok || v.(*PublishedTrack) != tr {
-		t.Fatal("SSRC 应当能查到对应轨道")
-	}
-	forgetSSRC(12345)
-	if _, ok := trackBySSRC.Load(uint32(12345)); ok {
-		t.Fatal("忘记后不应再查到")
-	}
-	// SSRC 0 是"尚未收到包"的占位值，不能进表（否则会互相覆盖）
-	rememberSSRC(0, tr)
-	if _, ok := trackBySSRC.Load(uint32(0)); ok {
-		t.Fatal("SSRC 0 不应登记")
-	}
-}
-
-// TestKeyframeForwarderForwardsPLI 验证拦截器真的会把订阅端的 PLI 转发给发布者。
-//
-// 这条测试针对一个实际踩过的坑：最初只登记了"发布者远端 SSRC"，而订阅端 PLI 里带的
-// 是**服务端发出去的流**的 SSRC，两者不同 → 查表落空 → PLI 被静默忽略（实测转发 0 条）。
-// 所以这里显式用一个"出向"SSRC 做映射，并断言计数器确实动了。
-func TestKeyframeForwarderForwardsPLI(t *testing.T) {
-	// info 必须设置：转发成功时会打日志用它（生产里轨道一定带 info）
-	tr := &PublishedTrack{info: &protocol.TrackInfo{ID: "test/track"}}
-	const outSSRC = 4242424242
-	rememberSSRC(outSSRC, tr)
-	defer forgetSSRC(outSSRC)
-
-	forwarded0, _ := FrameRequestStats()
-
-	f := &keyframeForwarder{}
-	base := interceptor.RTCPReaderFunc(func(b []byte, _ interceptor.Attributes) (int, interceptor.Attributes, error) {
-		return len(b), nil, nil
-	})
-	reader := f.BindRTCPReader(base)
-
-	// 注意：包级 rtcp.Marshal 对 PLI 这类反馈包会直接 panic（只支持 SR/RR/SDES/BYE 等），
-	// 必须用各包自己的 Marshal 方法。
-	pli, err := (&rtcp.PictureLossIndication{SenderSSRC: 1, MediaSSRC: outSSRC}).Marshal()
+// 反馈只影响所属 sender 的发布轨。不同连接即使使用相同 SSRC 也互不干扰。
+func TestKeyframeFeedbackUsesSubscription(t *testing.T) {
+	first := &subSender{track: &PublishedTrack{info: &protocol.TrackInfo{ID: "first"}}}
+	second := &subSender{track: &PublishedTrack{info: &protocol.TrackInfo{ID: "second"}}}
+	const outgoing = 4242424242
+	pli, err := (&rtcp.PictureLossIndication{SenderSSRC: 1, MediaSSRC: outgoing}).Marshal()
 	if err != nil {
-		t.Fatalf("构造 PLI 失败: %v", err)
+		t.Fatal(err)
 	}
-	if _, _, err := reader.Read(pli, nil); err != nil {
-		t.Fatalf("拦截器读取失败: %v", err)
-	}
-
-	forwarded1, _ := FrameRequestStats()
-	if forwarded1-forwarded0 != 1 {
-		t.Fatalf("PLI 应当被转发一次，实际 %d", forwarded1-forwarded0)
-	}
-
-	// 未知 SSRC 不应触发任何转发
-	unknown, err2 := (&rtcp.PictureLossIndication{MediaSSRC: 999}).Marshal()
-	if err2 != nil {
-		t.Fatalf("构造 PLI 失败: %v", err2)
-	}
-	if _, _, err := reader.Read(unknown, nil); err != nil {
-		t.Fatalf("读取失败: %v", err)
-	}
-	forwarded2, _ := FrameRequestStats()
-	if forwarded2 != forwarded1 {
-		t.Fatalf("未知 SSRC 不应转发，实际又多了 %d 次", forwarded2-forwarded1)
+	first.forwardKeyframeRequest(pli)
+	first.ssrc.Store(123)
+	first.forwardKeyframeRequest(pli)
+	first.forwardKeyframeRequest([]byte{0xff, 0, 1})
+	if first.track.lastPLINs.Load() != 0 {
+		t.Fatal("unbound, unrelated or malformed feedback was forwarded")
 	}
 
-	// 畸形 RTCP 不能 panic，也不能吞掉包（照常放行）
-	if n, _, err := reader.Read([]byte{0xff, 0x00, 0x01}, nil); err != nil || n != 3 {
-		t.Fatalf("畸形 RTCP 应照常放行，n=%d err=%v", n, err)
+	first.ssrc.Store(outgoing)
+	second.ssrc.Store(outgoing)
+	first.forwardKeyframeRequest(pli)
+	if first.track.lastPLINs.Load() == 0 || second.track.lastPLINs.Load() != 0 {
+		t.Fatal("PLI routed to wrong subscription")
+	}
+	fir, err := (&rtcp.FullIntraRequest{SenderSSRC: 2, FIR: []rtcp.FIREntry{{SSRC: outgoing, SequenceNumber: 1}}}).Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second.forwardKeyframeRequest(fir)
+	if second.track.lastPLINs.Load() == 0 {
+		t.Fatal("FIR target ignored")
 	}
 }

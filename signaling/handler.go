@@ -181,7 +181,6 @@ func (h *Hub) handleJoin(c *Client, msg *protocol.Message) {
 		log.Printf("signaling: resumeToken 无效或已过期，按全新入会处理 session=%s room=%s", c.ID, msg.RoomID)
 	}
 
-	room := h.manager.GetOrCreate(msg.RoomID)
 	pid := newID("p")
 
 	// 身份与显示名：令牌存在时以令牌为准（昵称不可伪造）
@@ -204,7 +203,8 @@ func (h *Hub) handleJoin(c *Client, msg *protocol.Message) {
 	p.SetIdentity(identity)
 	p.SetCanPublishData(c.grants().CanPublishData)
 
-	if err := room.Join(p); err != nil {
+	room, err := h.manager.Join(msg.RoomID, p)
+	if err != nil {
 		c.fail(msg, protocol.ErrRoomFull, err.Error())
 		return
 	}
