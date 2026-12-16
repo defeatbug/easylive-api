@@ -41,7 +41,7 @@ func main() {
 		tag       = flag.String("tag", "", "本次运行标签（用于目录名，如 20lanes-720p）")
 		prefix    = flag.String("identity", "load", "身份前缀")
 		stagger   = flag.Duration("stagger", 150*time.Millisecond, "每路之间的启动间隔（避免惊群）")
-		debug     = flag.Bool("debug", false, "打印协商细节（扩展 ID / payload type / extmap）")
+		debug     = flag.Bool("debug", false, "打印协商细节（payload type / extmap）")
 	)
 	flag.Parse()
 
@@ -58,11 +58,11 @@ func main() {
 	}
 
 	// ICE 配置与令牌只取一次，所有路共用：否则 N 路会打 N 次 /ice（还可能各签一份凭证）
-	ice, err := loadtest.FetchICE(ctx, *wsURL, *prefix)
-	if err != nil {
-		log.Printf("loadtest: 拉取 /ice 失败（将只用默认 STUN）: %v", err)
-	}
 	token := loadtest.FetchToken(ctx, *wsURL, *room, *prefix+"-00")
+	ice, err := loadtest.FetchICE(ctx, *wsURL, *prefix, token)
+	if err != nil {
+		log.Printf("loadtest: 拉取 /ice 失败（将只使用本机候选）: %v", err)
+	}
 	if token != "" {
 		log.Printf("loadtest: 已获取访问令牌")
 	}

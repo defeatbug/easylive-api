@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -177,11 +178,16 @@ func httpBase(wsURL string) string {
 //
 // 压测必须走这条路径：中继（TURN）与直连是评测里的两个对照条件，
 // 而中继凭证是由服务端现签的，硬编码 STUN 就测不了中继。
-func FetchICE(ctx context.Context, wsURL, identity string) ([]iceServerJSON, error) {
+func FetchICE(ctx context.Context, wsURL, identity, token string) ([]iceServerJSON, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		httpBase(wsURL)+"/ice?identity="+identity, nil)
+		httpBase(wsURL)+"/ice?identity="+url.QueryEscape(identity), nil)
 	if err != nil {
 		return nil, err
+	}
+	if key := strings.TrimSpace(envTokenAPIKey()); key != "" {
+		req.Header.Set("X-API-Key", key)
+	} else if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

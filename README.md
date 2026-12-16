@@ -15,6 +15,8 @@
 
 单节点生产部署（宿主机二进制 + systemd + nginx）见 **[deployment-example/README.md](deployment-example/README.md)**。
 
+内网 SFU 对公网提供会议时，参阅[中继配置与跨网验收](deployment-example/api/README.md#内网-sfu-与公网参会)。浏览器使用临时 TURN 凭证。固定的 `EXTERNAL_TURN_*` 口令仅供 SFU 使用。
+
 ## 快速开始
 
 ### 方式 A：Dev Container（推荐）
@@ -98,7 +100,7 @@ go run ./cmd/loadtest -ws ws://127.0.0.1:8080/ws -room bench \
 
 - **为什么用合成客户端**：浏览器压测会被测试机的编解码/渲染能力先卡住，测出来的是"测试机的上限"；
   合成客户端只收发 RTP，测的是**服务端的转发与信令开销**。主观画质必须另用真实浏览器测。
-- **单向延迟**用自定义 RTP 头扩展携带发送时刻（同一进程时钟），得到"传输 + 服务端转发"的耗时，
+- **单向延迟**用合成视频 RTP 载荷携带发送时刻（同一进程时钟），得到"传输 + 服务端转发"的耗时，
   **不含**采集/编码/解码/渲染——这个边界必须写清楚，否则数字会被误读。
 - **CPU** 用 `/healthz` 的 `cpuSeconds`（`getrusage` 累计值）差分算；`/healthz` 里不自己算百分比，
   是为了让采样方掌握采样窗口。

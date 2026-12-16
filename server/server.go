@@ -443,20 +443,43 @@ func (s *Server) build() *fiber.App {
 	// 而把长期 TURN 密钥发给浏览器等于把中继开放成免费代理。这里按 coturn 的
 	// use-auth-secret 方案现签**临时凭证**（有效期 TURN_CRED_TTL，默认 1 小时）。
 	//
-	// identity 由客户端自报：它只影响凭证的归属标注，不能借此获得额外权限；
-	// 真正的授权边界是"密钥不下发 + 凭证会过期"。
+	// 外部服务的固定口令只供 SFU 使用。只有签发临时凭证时才需要认证。
 	router.Get("/ice", func(c *fiber.Ctx) error {
-		identity := c.Query("identity", "anonymous")
-		servers := turn.Servers(cfg.StunURLs, cfg.TurnURLs, cfg.TurnSecret, identity, cfg.TurnCredTTL,
-			turn.Static(cfg.ExternalTurnURLs, cfg.ExternalTurnUsername, cfg.ExternalTurnCredential)...)
+		c.Set(fiber.HeaderCacheControl, "private, no-store")
+		enabled := len(cfg.TurnURLs) > 0 && cfg.TurnSecret != ""
+		var identity string
+		if enabled {
+			a := s.hub.Authenticator()
+			header := strings.Fields(c.Get(fiber.HeaderAuthorization))
+			switch {
+			case len(header) == 2 && strings.EqualFold(header[0], "Bearer"):
+				claims, err := a.Verify(header[1])
+				if err == nil && claims.Video.RoomJoin {
+					identity = claims.Identity()
+				}
+			case apiKeyMatches(c.Get("X-API-Key"), cfg.TokenAPIKey):
+				identity = c.Query("identity", "loadtest")
+			case cfg.AppEnv == "development" && !a.Enabled():
+				identity = c.Query("identity", "anonymous")
+			default:
+				if u := s.sessionUser(c); u != nil {
+					identity = u.Username
+				}
+			}
+			if identity == "" {
+				return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "请使用有效的入会令牌或登录会话获取 TURN 凭证"})
+			}
+		}
+		ttl := cfg.TurnCredTTL
+		if ttl <= 0 {
+			ttl = time.Hour
+		}
 		return c.JSON(fiber.Map{
-			"iceServers":  servers,
-			"ttlSeconds":  turn.TTLSeconds(cfg.TurnCredTTL),
-			"turnEnabled": len(cfg.TurnURLs) > 0 && cfg.TurnSecret != "",
-			// externalTurn=true 表示同时下发了外部 TURN 服务（静态凭证）。
-			// 本机若无法对公网开放媒体端口，就靠它兜底（媒体全程走中继）。
-			"externalTurn":     len(cfg.ExternalTurnURLs) > 0,
-			"credentialScheme": "turn-rest-api", // coturn --use-auth-secret（外部 TURN 用静态凭证）
+			"iceServers":       turn.Servers(cfg.StunURLs, cfg.TurnURLs, cfg.TurnSecret, identity, ttl),
+			"turnEnabled":      enabled,
+			"ttlSeconds":       turn.TTLSeconds(ttl),
+			"sfuTurnEnabled":   enabled || len(cfg.ExternalTurnURLs) > 0,
+			"credentialScheme": "turn-rest-api",
 		})
 	})
 

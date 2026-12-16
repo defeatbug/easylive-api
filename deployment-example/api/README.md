@@ -54,10 +54,19 @@ scp -r migrations user@10.1.0.202:/opt/easylive/api/
 cp /opt/easylive/api/.env.example /opt/easylive/api/.env
 # 编辑 /opt/easylive/api/.env，必填：
 #   JWT_SECRET、TOKEN_API_KEY（openssl rand 生成，见 .env.example 开头）
-#   SFU_ADVERTISE_IP=10.1.0.202,2607:5501:3000:14ad::2
+#   SFU_ADVERTISE_IP=10.1.0.202
 #   POSTGRES_PASSWORD（必须与已有数据卷一致，见第 4 节）
 #   DEEPSEEK_API_KEY（要用 AI 问答/纪要时填）
 ```
+
+### 内网 SFU 与公网参会
+
+网页和 WebSocket 经过 HTTPS 反代。媒体另外建立连接。设置 `SFU_ADVERTISE_IP=10.1.0.202` 可保留 EasyTier 直连。没有该内网路由的用户需要可达的媒体入口。ICE-TCP 可以处理 UDP 不通的情况，前提是浏览器能访问 SFU 的 TCP 端口。
+
+1. 在公网主机部署带认证的 TURN 服务，使用独立域名。若与 Nginx Proxy Manager 共用主机，请为 TURN 分配独立监听端口，放行实际使用的监听端口和配置的 UDP 中继端口范围。启用 `turns:` 时还需匹配域名的有效证书。确认 SFU 能主动连接这个服务。
+2. 按 [.env.example](.env.example) 填写 `TURN_URLS` 和 `TURN_SECRET`。SFU 和浏览器都可获取中继候选。浏览器仅收到临时凭证。若已使用第三方的 `EXTERNAL_TURN_*`，固定口令仅供 SFU，升级后需要浏览器中继的部署应另配上述临时凭证。以前下发过的固定口令建议轮换。
+3. 生产环境启用鉴权。签发 TURN 凭证的 `GET /ice` 接受带入会权限的 Bearer JWT、已登录会话或运维脚本的 `X-API-Key`。反代应转发授权头并禁止缓存响应。仅 STUN 配置无需认证。免登录演示限开发环境。
+4. 检查第 8 节的返回值。`turnEnabled` 表示配置了客户端临时凭证，`sfuTurnEnabled` 包含 SFU 专用中继。两项都不能证明实际已连通。用手机关闭 Wi-Fi 和 EasyTier 进会，与内网设备互测，确认双方能听见声音、画面持续变化，网络统计里能看到实际发送和接收线路。
 
 ## 4. postgres（docker 里只剩它一个容器）
 
@@ -117,11 +126,12 @@ ssh user@10.1.0.202 'sudo systemctl restart easylive-api'
 ```bash
 # ① 服务健康
 curl -fsS http://127.0.0.1:3000/healthz && echo
-# ② ICE 配置下发（含 STUN；TURN 留空时不含 turn）
-curl -fsS "http://127.0.0.1:3000/ice?identity=smoke" && echo
+# ② 在本机已加载 TOKEN_API_KEY 的运维终端检查。仅打印状态，避免保存临时口令。
+curl -fsS -H "X-API-Key: $TOKEN_API_KEY" http://127.0.0.1:3000/ice \
+  | jq '{turnEnabled,sfuTurnEnabled,ttlSeconds}'
 # ③ 启动日志里有广播地址
 journalctl -u easylive-api --since "5 min ago" | grep "广播 ICE 候选地址"
-# 应看到：sfu: 广播 ICE 候选地址 [10.1.0.202 2607:5501:3000:14ad::2]（udp/7881 tcp/7882）
+# 应看到：sfu: 广播 ICE 候选地址 [10.1.0.202]（udp/7881 tcp/7882）
 # ④ 浏览器打开 https://hjy.dmmcloud.com 进房间，两边能看到对方视频
 ```
 
@@ -131,6 +141,6 @@ journalctl -u easylive-api --since "5 min ago" | grep "广播 ICE 候选地址"
 |---|---|
 | 服务起不来，`SESSION_SECRET 显式配置时至少 16 字符` | .env 里 SESSION_SECRET 填短了；删掉它（留空回落到 JWT_SECRET）或改成 16 位以上 |
 | 日志 `数据层未启用` | postgres 没起来或密码不对；先 `docker ps` 看容器，再核对 .env 里的 POSTGRES_PASSWORD 与数据卷是否一致 |
-| 信令连得上、画面永远黑 | 7881/udp 没放行，或 SFU_ADVERTISE_IP 没填公网 IPv6；看第 8 节第 ③ 条日志确认广播地址 |
+| 信令连得上、画面永远黑 | 打开会议的网络统计，分别确认发送和接收线路。检查直连候选和中继，见第 3 节 |
 | AI 问答报未就绪 | DEEPSEEK_API_KEY 或 PIPER_MODEL_PATH 没配；缺 AI 资产不影响开会，只影响 AI 功能 |
 | 前端页面 404 / 刷新子路径 404 | nginx 没配好或没 reload；检查 sites-enabled 软链与 `nginx -t` |

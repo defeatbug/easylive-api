@@ -6,17 +6,19 @@
 
 | 维度 | 指标 | 怎么测 | 边界（不包含什么） |
 |---|---|---|---|
-| 延迟 | 单向延迟 P50/P95 | 自定义 RTP 头扩展 `urn:easylive:send-timestamp` 携带发送时刻（毫秒）；接收端用**同一个进程级时钟**减去它 | **不含**采集、编码、解码、渲染；是"传输 + 服务端转发"的耗时 |
-| 延迟 | RTT P50/P95 | 被提名（nominated）候选对的 `currentRoundTripTime` | — |
+| 延迟 | 单向延迟 P50/P95 | 合成视频 RTP 载荷携带进程标记和单调时钟时间（纳秒）；接收端用**同一个进程级时钟**减去它 | **不含**采集、编码、解码、渲染；是"传输 + 服务端转发"的耗时 |
+| 延迟 | RTT P50/P95 | 发布与订阅各自被提名候选对的 `currentRoundTripTime`，取两者较大值 | — |
 | 质量 | 抖动、丢包率 | `inbound-rtp` 的 `jitter` / `packetsLost` 差分 | 丢包率按"本窗口丢失 / (丢失+收到)"算，不是累计值 |
 | 吞吐 | 上行码率/路 | **发送端自计数**（逐包累加载荷字节） | Pion 的 `GetStats()` **不产出 outbound-rtp**，所以上行只能自己数（这也更准） |
 | 吞吐 | 下行码率/路 | `inbound-rtp.bytesReceived` 差分 | 只算载荷+头，不含重传之外的链路开销 |
 | 资源 | CPU 占用 % | `/healthz` 的 `cpuSeconds`（`getrusage` 累计值）两次采样差分 ÷ 墙上时间 | 是**整个进程**的 CPU，不是单房间 |
 | 资源 | 内存、goroutine | `/healthz` 的 `heapAllocMB` / `goroutines` 峰值 | Go 堆分配量，不等于 RSS |
 
+`lanes.csv` 的 `subscribeTracks` 是每路从入会至当前收到首包的轨道数。单向延迟只统计同一压测进程生成的视频包。每秒的 P50 和 P95 写在 `lanes.csv` 中，汇总表的延迟行对各采样窗口的 P50 再做统计。
+
 两个容易测错的点（都踩过）：
 
-1. **RTT 不能取"所有 succeeded 候选对的最大值"**。ICE 会保留多条连通性检查对，其中有些 RTT 高达 90ms+（例如 ICE-TCP 兜底路径受 TCP 延迟 ACK 影响），而真正承载体的是**被提名那一对**（本机 loopback 实测 0.2—0.4ms）。取最大值会让 RTT 虚高约 500 倍。
+1. **RTT 不能取"所有 succeeded 候选对的最大值"**。ICE 会保留多条连通性检查对，其中有些 RTT 高达 90ms+（例如 ICE-TCP 兜底路径受 TCP 延迟 ACK 影响），而真正承载媒体的是**被提名那一对**（本机 loopback 实测 0.2—0.4ms）。取最大值会让 RTT 虚高约 500 倍。
 2. **单向延迟必须用同一个时钟原点**。发送端与接收端如果各用"自己的启动时刻"做基准，差值会带常量偏差甚至为负，表现为"协商成功但一个样本都没有"。
 
 ### 1.1 质量四列从哪来（客户端上报）
@@ -70,7 +72,7 @@ go run ./cmd/loadtest \
 | `-lanes` | 并发路数；每路发布 1 视频 + 1 音频，并订阅其他人的轨道 |
 | `-video-kbps` / `-audio-kbps` | 每路目标码率；`-video-kbps 0` 可只测音频 |
 | `-subscribe=false` | 只发布不收（测"广播扇出"与"纯上行"） |
-| `-debug` | 打印协商细节：payload type、扩展 ID、extmap、候选对 |
+| `-debug` | 打印协商细节：payload type、extmap、候选对 |
 | `-stagger` | 各路的启动间隔（默认 150ms，避免惊群） |
 
 **为什么用合成客户端而不是浏览器**：浏览器的编解码与渲染会先成为瓶颈，测出来的上限是**测试机的能力**；合成客户端只收发 RTP，测的是**服务端的转发与信令开销**。主观画质与端侧耗时必须另用真实浏览器测。
@@ -128,6 +130,6 @@ LANES="2 4 8" VIDEO_KBPS="800 1500" ./scripts/matrix.sh
 ## 6. 本机无法覆盖、必须到服务器上做的部分
 
 - 真实公网路径与 NAT 穿透（本机只有 loopback）；
-- **强制中继**：把 `TURN_URLS` 只留 `?transport=udp` 并封掉 7881/udp，用界面「指标」面板确认 `candidateType=relay`，再对比 RTT/码率；
+- **强制中继**：用 Web 项目的 `PROBE_ROUTE=relay-udp` 或 `relay-tcp` 运行 `scripts/media-probe.mjs`，核对选中候选对与实际解码。只关闭 UDP 仍可能通过 ICE-TCP 直连。
 - LiveKit 同条件对照（需要能跑它的容器）；
 - 与数据库相关的链路（迁移执行、指标落库、聚合查询）——见 `deployment-example/api/README.md` 的验收清单。

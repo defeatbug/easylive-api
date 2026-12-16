@@ -1,8 +1,6 @@
 // 客户端 ICE 配置（/ice）的端到端测试。
 //
-// 为什么值得单独测：中继能不能用只取决于"下发的凭证是否被 coturn 认可"，
-// 而这一步在本地无法真的连一次 coturn（需要公网服务器）。所以这里把**凭证算法**
-// 用独立实现校验一遍：只要 HMAC-SHA1 + username 格式一致，coturn 就一定会接受。
+// 分别检查实际 SDP、授权和凭证算法。线路可达性由双端媒体测试验证。
 package signaling_test
 
 import (
@@ -15,6 +13,12 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"easylive-api/auth"
+	"easylive-api/config"
+	"easylive-api/sfu"
+
+	"github.com/pion/webrtc/v4"
 )
 
 type iceServerJSON struct {
@@ -32,7 +36,12 @@ type iceResponse struct {
 
 func fetchICE(t *testing.T, base, identity string) iceResponse {
 	t.Helper()
-	resp, err := http.Get(base + "/ice?identity=" + identity)
+	req, err := http.NewRequest(http.MethodGet, base+"/ice?identity="+identity, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-API-Key", testAPIKey)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("请求 /ice 失败: %v", err)
 	}
@@ -119,5 +128,118 @@ func TestE2EICEServers(t *testing.T) {
 	}
 	if !strings.HasSuffix(other.ICEServers[1].Username, ":bob") {
 		t.Fatalf("用户名应带上 identity，实际 %q", other.ICEServers[1].Username)
+	}
+}
+
+func TestICEHostCandidates(t *testing.T) {
+	for _, tcp := range []bool{false, true} {
+		t.Run("tcp="+strconv.FormatBool(tcp), func(t *testing.T) {
+			cfg := &config.Config{MediaUDPPort: freeUDPPort(t), AdvertiseIP: "127.0.0.1", IncludeLoopback: true}
+			if tcp {
+				cfg.ICETCPPort = freeTCPPort(t)
+			}
+			engine, err := sfu.NewEngine(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer engine.Close()
+			pc, err := engine.NewPeerConnection("alice")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pc.Close()
+			if _, err = pc.CreateDataChannel("ice", nil); err != nil {
+				t.Fatal(err)
+			}
+			offer, err := pc.CreateOffer(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := webrtc.GatheringCompletePromise(pc)
+			if err = pc.SetLocalDescription(offer); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("ICE gathering timed out")
+			}
+			var udp, passive bool
+			for _, line := range strings.Split(pc.LocalDescription().SDP, "\n") {
+				f := strings.Fields(line)
+				if len(f) < 8 || !strings.HasPrefix(line, "a=candidate:") || f[7] != "host" {
+					continue
+				}
+				if strings.EqualFold(f[2], "udp") && f[5] == strconv.Itoa(cfg.MediaUDPPort) {
+					udp = true
+				}
+				if strings.EqualFold(f[2], "tcp") {
+					if !tcp || f[5] != strconv.Itoa(cfg.ICETCPPort) || !strings.Contains(line, "tcptype passive") {
+						t.Fatalf("unexpected TCP candidate %s", line)
+					}
+					passive = true
+				}
+			}
+			if !udp || passive != tcp {
+				t.Fatalf("UDP=%t, passive TCP=%t, want TCP=%t", udp, passive, tcp)
+			}
+		})
+	}
+}
+
+func TestICECredentialsRequireAuthorization(t *testing.T) {
+	secret := strings.Repeat("k", 32)
+	ts := startServerFull(t, 0, "required", secret, "production")
+	base := "http://" + strings.TrimSuffix(strings.TrimPrefix(ts.url, "ws://"), "/ws")
+	ts.cfg.ExternalTurnURLs = []string{"turn:static.example.com:3478"}
+	ts.cfg.ExternalTurnUsername = "server"
+	ts.cfg.ExternalTurnCredential = "server-only"
+	if got := fetchICE(t, base, "guest"); len(got.ICEServers) != 0 {
+		t.Fatal("static credential leaked")
+	}
+	ts.cfg.TurnURLs = []string{"turn:example.com:3478"}
+	ts.cfg.TurnSecret = "ephemeral-test"
+	issuer := auth.New(secret, time.Hour, auth.ModeRequired)
+	for _, tc := range []struct {
+		name   string
+		token  string
+		join   bool
+		status int
+	}{
+		{"guest", "", false, 401}, {"bad", "invalid", false, 401}, {"missing grant", "issue", false, 401}, {"attendee", "issue", true, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, base+"/ice?identity=spoof", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			token := tc.token
+			if token == "issue" {
+				token, _, err = issuer.Issue("alice", "Alice", auth.VideoGrant{RoomJoin: tc.join, Room: "test"})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if token != "" {
+				req.Header.Set("Authorization", "Bearer "+token)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != tc.status || !strings.Contains(resp.Header.Get("Cache-Control"), "no-store") {
+				t.Fatalf("status %d, cache %q", resp.StatusCode, resp.Header.Get("Cache-Control"))
+			}
+			if tc.status == 200 {
+				var got iceResponse
+				if err = json.NewDecoder(resp.Body).Decode(&got); err != nil {
+					t.Fatal(err)
+				}
+				if len(got.ICEServers) != 1 || !strings.HasSuffix(got.ICEServers[0].Username, ":alice") || got.ICEServers[0].Credential == "server-only" || got.TTLSeconds != 3600 {
+					t.Fatalf("unexpected /ice response %+v", got)
+				}
+			}
+		})
 	}
 }

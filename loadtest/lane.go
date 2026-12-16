@@ -2,6 +2,7 @@ package loadtest
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"fmt"
 	"log"
@@ -19,7 +20,6 @@ import (
 	"github.com/pion/webrtc/v4"
 
 	"easylive-api/protocol"
-	"easylive-api/sfu"
 )
 
 // Options 是一路压测客户端的配置。
@@ -35,7 +35,7 @@ type Options struct {
 	SampleEvery time.Duration
 	Timeout     time.Duration
 	ICE         []iceServerJSON // 可在多路之间共享（避免每路都请求一次 /ice）
-	// Debug 打开后会打印协商细节（payload type、扩展 ID、extmap 行），
+	// Debug 打开后会打印协商细节（payload type、extmap 行），
 	// 用于排查"连接正常但收不到媒体/测不到延迟"这类问题
 	Debug bool
 }
@@ -72,7 +72,7 @@ type Sample struct {
 	InKbps  float64 `json:"inKbps"`
 	OutKbps float64 `json:"outKbps"`
 
-	// 单向延迟（毫秒）：由自定义头扩展携带发送时刻，端到端测量（同机时钟一致）
+	// 单向延迟（毫秒）：由合成视频载荷携带发送时刻，端到端测量（同机时钟一致）
 	LatencyP50     float64 `json:"latencyP50Ms"`
 	LatencyP95     float64 `json:"latencyP95Ms"`
 	LatencyMax     float64 `json:"latencyMaxMs"`
@@ -116,7 +116,7 @@ func RunLane(ctx context.Context, opts Options, index int, sink func(Sample)) {
 		_ = wsc.send(&protocol.Message{Type: protocol.TypeLeave})
 	}()
 
-	// ---- 媒体引擎：注册延迟测量扩展（与浏览器一样用默认拦截器）----
+	// ---- 媒体引擎：与浏览器一样用默认拦截器 ----
 	api, err := newLoadAPI()
 	if err != nil {
 		fail(err)
@@ -199,6 +199,7 @@ func RunLane(ctx context.Context, opts Options, index int, sink func(Sample)) {
 			Candidate: &protocol.Candidate{Candidate: init.Candidate, SDPMid: init.SDPMid, SDPMLineIndex: init.SDPMLineIndex}})
 	})
 	subPC.OnTrack(func(remote *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		lane.receivedTracks.Add(1) // OnTrack 在首个 RTP 包到达后触发
 		go lane.readRemote(remote)
 	})
 
@@ -221,13 +222,6 @@ func RunLane(ctx context.Context, opts Options, index int, sink func(Sample)) {
 	sendCtx, stopSend := context.WithCancel(ctx)
 	defer stopSend()
 	for _, s := range senders {
-		s.debug = o.Debug
-		if o.Debug {
-			id := lane.identity
-			s.debugf = func(format string, args ...any) {
-				log.Printf("loadtest["+id+"]: "+format, args...)
-			}
-		}
 		go s.run(sendCtx)
 	}
 
@@ -264,6 +258,7 @@ func RunLane(ctx context.Context, opts Options, index int, sink func(Sample)) {
 			}
 			lastAt, lastSentBytes = out.At, sentBytes
 			out.PublishTracks = len(senders)
+			out.SubscribeTracks = int(lane.receivedTracks.Load())
 			if sentPackets == 0 && len(senders) > 0 && acc.initialized {
 				var fails uint64
 				for _, sd := range senders {
@@ -306,17 +301,12 @@ type laneState struct {
 	identity string
 	ws       *wsConn
 
-	mu       sync.Mutex
-	pubPC    *webrtc.PeerConnection
-	subPC    *webrtc.PeerConnection
-	pending  map[string][]webrtc.ICECandidateInit // target -> 候选（远端描述未就绪时缓存）
-	subQueue chan struct{}
-	subCount int
-	// pubExtID 是发布连接协商出来的延迟扩展 ID；subExtID 是订阅连接的。
-	// 两者不一致时无法可靠解析延迟，会关闭延迟测量（如实记录而不是给假数据）。
-	pubExtID uint8
-	subExtID uint8
-	warned   bool
+	mu             sync.Mutex
+	pubPC          *webrtc.PeerConnection
+	subPC          *webrtc.PeerConnection
+	pending        map[string][]webrtc.ICECandidateInit // target -> 候选（远端描述未就绪时缓存）
+	subQueue       chan struct{}
+	receivedTracks atomic.Int32
 
 	// senders 保存本路发布的发送器，协商完成后用它回填 payload type
 	senders []*rtpSender
@@ -341,11 +331,8 @@ type rtpSender struct {
 	packets         int
 	lastPacketBytes int
 	isVideo         bool
-	extID           uint8
-	startedAt       time.Time
-
-	seq       uint16
-	timestamp uint32
+	seq             uint16
+	timestamp       uint32
 
 	// 自己计数而不是读 GetStats：**Pion 的 GetStats 不产出 outbound-rtp 统计**
 	// （只收集 ICE/DTLS/SCTP/DataChannel/PeerConnection 与接收端入向统计），
@@ -353,10 +340,6 @@ type rtpSender struct {
 	sentPackets atomic.Uint64
 	sentBytes   atomic.Uint64
 	writeFails  atomic.Uint64
-	extErr      atomic.Uint64
-
-	debug  bool
-	debugf func(format string, args ...any)
 }
 
 func (s *rtpSender) run(ctx context.Context) {
@@ -389,18 +372,8 @@ func (s *rtpSender) run(ctx context.Context) {
 					},
 					Payload: body,
 				}
-				if s.isVideo && s.extID > 0 {
-					// 发送时刻（毫秒，截断到 32 位）：订阅端用"收到时间 - 这个值"算单向延迟。
-					// 必须与接收端共用**进程级**原点（latencyBase），否则会有常量偏差甚至负数。
-					var ts [4]byte
-					binary.BigEndian.PutUint32(ts[:], uint32(time.Since(latencyBase).Milliseconds()))
-					if err := pkt.Header.SetExtensionWithProfile(s.extID, ts[:], 0xBEDE); err != nil {
-						s.extErr.Add(1) // 不再静默：写扩展失败会让延迟测量全空
-					}
-					if s.debug && s.sentPackets.Load() < 3 {
-						s.debugf("发送包 ext=%v extIDs=%v extID=%d len1=%d",
-							pkt.Header.Extension, pkt.Header.GetExtensionIDs(), s.extID, len(pkt.Header.GetExtension(s.extID)))
-					}
+				if s.isVideo {
+					stampPayload(body, time.Since(latencyBase))
 				}
 				if werr := s.track.WriteRTP(pkt); werr != nil {
 					// 通常是"尚未绑定发送端"（协商未完成）或编解码不匹配。
@@ -422,12 +395,6 @@ func (s *rtpSender) run(ctx context.Context) {
 
 func newLoadAPI() (*webrtc.API, error) {
 	m := &webrtc.MediaEngine{}
-	if err := m.RegisterHeaderExtension(
-		webrtc.RTPHeaderExtensionCapability{URI: sfu.LatencyExtensionURI},
-		webrtc.RTPCodecTypeVideo,
-	); err != nil {
-		return nil, fmt.Errorf("注册延迟扩展失败: %w", err)
-	}
 	if err := m.RegisterDefaultCodecs(); err != nil {
 		return nil, err
 	}
@@ -472,7 +439,6 @@ func (l *laneState) addVideoTrack(pc *webrtc.PeerConnection, _ *webrtc.API) (*rt
 		packets:         packets,
 		lastPacketBytes: last,
 		payloadBytes:    videoPayloadBytes,
-		startedAt:       time.Now(),
 		ssrc:            ssrcOf(sender),
 	}, nil
 }
@@ -498,7 +464,6 @@ func (l *laneState) addAudioTrack(pc *webrtc.PeerConnection, _ *webrtc.API) (*rt
 		interval:     20 * time.Millisecond,
 		packets:      1,
 		payloadBytes: bytesPerPacket,
-		startedAt:    time.Now(),
 		ssrc:         ssrcOf(sender),
 	}, nil
 }
@@ -535,8 +500,6 @@ func (l *laneState) publish(ctx context.Context, pc *webrtc.PeerConnection) erro
 	// 刻意**不等待** ICE 收集完成：这里曾经写着 <-webrtc.GatheringCompletePromise(pc)，
 	// 结果对着真实公网服务器时，收集要等 STUN 服务器响应（跨境网络下可能几十秒），
 	// 表现为"发布超时"——和服务端曾经犯的错一模一样。候选走 trickle 就够了。
-	l.pubExtID = extIDFromSDP(pc.LocalDescription().SDP, sfu.LatencyExtensionURI)
-
 	resp, err := l.ws.request(ctx, &protocol.Message{
 		Type: protocol.TypePublish, SDP: pc.LocalDescription().SDP, Source: "camera",
 	}, protocol.TypePublishAnswer, l.opts.Timeout)
@@ -552,8 +515,8 @@ func (l *laneState) publish(ctx context.Context, pc *webrtc.PeerConnection) erro
 	l.fillPayloadTypes(pc.LocalDescription().SDP)
 	if l.opts.Debug {
 		local := pc.LocalDescription().SDP
-		log.Printf("loadtest[%s]: 发布协商完成 延迟扩展ID=%d extmap=%v payloadTypes=%v",
-			l.identity, l.pubExtID, extmapLines(local), trackTypes(l.senders))
+		log.Printf("loadtest[%s]: 发布协商完成 extmap=%v payloadTypes=%v",
+			l.identity, extmapLines(local), trackTypes(l.senders))
 	}
 	return nil
 }
@@ -598,10 +561,7 @@ func (l *laneState) fillPayloadTypes(sdpText string) {
 		name := "opus"
 		if s.isVideo {
 			name = "VP8"
-			// 视频轨才带延迟测量扩展（音频包太小，且延迟主要由视频体现）。
-			// 之前漏了这一行：协商到的 ID 只存在 lane 上，发送器仍然是 0，
-			// 于是"设置了扩展"的分支从未执行，接收端一个延迟样本都拿不到。
-			s.extID = l.pubExtID
+
 		}
 		if pt, ok := payloadTypeFromSDP(sdpText, name); ok {
 			s.payloadTyp = pt
@@ -637,14 +597,8 @@ func (l *laneState) subscribe(ctx context.Context, trackID string) {
 	if err := pc.SetLocalDescription(answer); err != nil {
 		return
 	}
-	if l.subExtID == 0 {
-		l.subExtID = extIDFromSDP(pc.LocalDescription().SDP, sfu.LatencyExtensionURI)
-	}
 	_ = l.ws.send(&protocol.Message{Type: protocol.TypeAnswer, Target: protocol.TargetSub, ID: resp.ID, SDP: pc.LocalDescription().SDP})
 
-	l.mu.Lock()
-	l.subCount++
-	l.mu.Unlock()
 }
 
 // handleEvents 处理服务端事件：ICE 候选、后来者的新轨道。
@@ -712,60 +666,50 @@ func (l *laneState) flushCandidates(target string) {
 	}
 }
 
-// readRemote 持续读取订阅到的 RTP，既保持接收路径通畅，也顺带解析延迟扩展。
+// SFU 会剥离连接专用的 RTP 头扩展。仅在合成视频的定长载荷中写入进程标记和单调时钟，
+// 不改变每包大小，也不把其他压测进程发来的数据混入同一时钟域。
+var latencyBase = time.Now()
+var runID = func() (id [8]byte) { rand.Read(id[:]); return }()
+
+func stampPayload(payload []byte, elapsed time.Duration) {
+	if len(payload) < 16 {
+		return
+	}
+	copy(payload, runID[:])
+	binary.BigEndian.PutUint64(payload[8:16], uint64(elapsed))
+}
+
+func packetLatency(payload []byte, elapsed time.Duration) (time.Duration, bool) {
+	if len(payload) < 16 || [8]byte(payload) != runID {
+		return 0, false
+	}
+	sent := time.Duration(binary.BigEndian.Uint64(payload[8:16]))
+	if sent < 0 || sent > elapsed {
+		return 0, false
+	}
+	return elapsed - sent, true
+}
+
 func (l *laneState) readRemote(remote *webrtc.TrackRemote) {
-	seen := 0
 	for {
 		pkt, _, err := remote.ReadRTP()
 		if err != nil {
 			return
 		}
-		if l.opts.Debug && seen < 3 {
-			seen++
-			log.Printf("loadtest[%s]: 收到远端包 kind=%s hasExt=%v extIDs=%v ext1=%d ext_sub=%d",
-				l.identity, remote.Kind().String(), pkt.Header.Extension, pkt.Header.GetExtensionIDs(),
-				len(pkt.Header.GetExtension(l.pubExtID)), len(pkt.Header.GetExtension(l.subExtID)))
-		}
-		ids := []uint8{l.pubExtID, l.subExtID}
-		var raw []byte
-		for _, id := range ids {
-			if id == 0 {
-				continue
-			}
-			if v := pkt.Header.GetExtension(id); len(v) >= 4 {
-				raw = v
-				break
-			}
-		}
-		if len(raw) < 4 {
+		if remote.Kind() != webrtc.RTPCodecTypeVideo {
 			continue
 		}
-		sent := time.Duration(binary.BigEndian.Uint32(raw[:4])) * time.Millisecond
-		delta := time.Since(latencyBase) - sent
-		if delta < 0 || delta > 10*time.Second {
-			continue // 明显异常（时钟或解析问题）不计入
+		if delta, ok := packetLatency(pkt.Payload, time.Since(latencyBase)); ok {
+			l.latency.add(float64(delta) / float64(time.Millisecond))
 		}
-		l.latency.add(float64(delta.Milliseconds()))
 	}
 }
 
-// ---------- 辅助 ----------
-
-// latencyBase 是延迟测量的**进程级**时间原点。
-//
-// 这台机器上的所有 lane 共享它：发送端写 time.Since(latencyBase)，接收端用同一个基准做减法。
-// 踩过的坑：一开始用"每路各自的启动时刻"做原点，发送端与接收端相差几百毫秒，
-// 算出来的延迟是负数，被健壮性检查当异常数据丢光——表现为"扩展协商成功却一个延迟样本都没有"。
-var latencyBase = time.Now()
-
-var (
-	rtpmapRe = regexp.MustCompile(`a=rtpmap:(\d+) ([A-Za-z0-9]+)/`)
-	extmapRe = regexp.MustCompile(`a=extmap:(\d+)(?:/[a-z]+)? ([^\r\n]+)`)
-)
+var rtpmapRe = regexp.MustCompile(`a=rtpmap:(\d+) ([A-Za-z0-9]+)/`)
 
 func payloadTypeFromSDP(sdpText, codecName string) (uint8, bool) {
 	for _, m := range rtpmapRe.FindAllStringSubmatch(sdpText, -1) {
-		if len(m) < 3 || !equalFold(m[2], codecName) {
+		if len(m) < 3 || !strings.EqualFold(m[2], codecName) {
 			continue
 		}
 		pt, err := strconv.Atoi(m[1])
@@ -774,57 +718,6 @@ func payloadTypeFromSDP(sdpText, codecName string) (uint8, bool) {
 		}
 	}
 	return 0, false
-}
-
-func extIDFromSDP(sdpText, uri string) uint8 {
-	for _, m := range extmapRe.FindAllStringSubmatch(sdpText, -1) {
-		if len(m) < 3 {
-			continue
-		}
-		if !containsFold(m[2], uri) {
-			continue
-		}
-		id, err := strconv.Atoi(m[1])
-		if err == nil && id > 0 && id <= 14 {
-			return uint8(id)
-		}
-	}
-	return 0
-}
-
-func equalFold(a, b string) bool {
-	return len(a) == len(b) && (a == b || stringsEqualFold(a, b))
-}
-
-func containsFold(haystack, needle string) bool {
-	if len(needle) == 0 || len(haystack) < len(needle) {
-		return false
-	}
-	for i := 0; i+len(needle) <= len(haystack); i++ {
-		if equalFold(haystack[i:i+len(needle)], needle) {
-			return true
-		}
-	}
-	return false
-}
-
-func stringsEqualFold(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := 0; i < len(a); i++ {
-		ca, cb := a[i], b[i]
-		if 'A' <= ca && ca <= 'Z' {
-			ca += 'a' - 'A'
-		}
-		if 'A' <= cb && cb <= 'Z' {
-			cb += 'a' - 'A'
-		}
-		if ca != cb {
-			return false
-		}
-	}
-	return true
 }
 
 // ---------- 延迟窗口与速率统计 ----------
@@ -919,11 +812,11 @@ func (a *rateAccumulator) fill(pubPC, subPC *webrtc.PeerConnection, out *Sample)
 			// （TCP 小包在 loopback 上受延迟 ACK 影响，RTT 约 90-190ms）把 UDP 的真实值
 			// （loopback <1ms）完全盖住，测出来的 RTT 高得离谱。
 			case webrtc.ICECandidatePairStats:
-				if v.Nominated && v.CurrentRoundTripTime > 0 {
+				if v.Nominated && v.CurrentRoundTripTime > rtt {
 					rtt = v.CurrentRoundTripTime
 				}
 			case *webrtc.ICECandidatePairStats:
-				if v.Nominated && v.CurrentRoundTripTime > 0 {
+				if v.Nominated && v.CurrentRoundTripTime > rtt {
 					rtt = v.CurrentRoundTripTime
 				}
 			}

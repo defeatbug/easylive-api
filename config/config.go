@@ -28,7 +28,7 @@ type Config struct {
 	// 用途（重要）：本机若是 NAT 型 VPS——公网只放行了 22/80/443、媒体端口无法开放——
 	// 那么"直连候选"对公网访客永远不可达。此时让 SFU 自己以 TURN 客户端身份申请中继候选，
 	// 媒体就变成「客户端 ↔ 公网 TURN ↔ SFU」，**不需要本机开放任何入向端口**。
-	// 客户端也会拿到同一组 TURN（可选），用于它们自己也需要中继的网络。
+	// 固定凭证只给 SFU 使用。浏览器通过 TURN_URLS 和 TURN_SECRET 获取临时凭证。
 	ExternalTurnURLs       []string
 	ExternalTurnUsername   string
 	ExternalTurnCredential string
@@ -192,7 +192,7 @@ func (c *Config) LogSummary() {
 	log.Printf("config: media udp=%d iceTcp=%d advertiseIP=%q stun=%v turn=%d 个（临时凭证 %s）",
 		c.MediaUDPPort, c.ICETCPPort, c.AdvertiseIP, c.StunURLs, len(c.TurnURLs), c.TurnCredTTL)
 	if len(c.ExternalTurnURLs) > 0 {
-		log.Printf("config: 外部 TURN 已配置 %d 个地址（SFU 与客户端都会用它申请中继候选）", len(c.ExternalTurnURLs))
+		log.Printf("config: 外部 TURN 已配置 %d 个地址（静态凭证仅供 SFU 申请中继候选）", len(c.ExternalTurnURLs))
 	}
 	if len(c.TurnURLs) > 0 && c.TurnSecret == "" {
 		log.Printf("config: 警告 配置了 TURN_URLS 但没有 TURN_SECRET，将不下发 TURN（无凭证的中继只会拖慢建连）")

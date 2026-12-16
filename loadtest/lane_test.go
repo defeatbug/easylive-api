@@ -1,13 +1,12 @@
 // 纯函数单测：SDP 解析、码率→包数换算、百分位。
 //
-// 这几处都是"错了不会报错、只会让数字变得好看但不真实"的地方（例如扩展 ID 解析不到 →
+// 这几处都是"错了不会报错、只会让数字变得好看但不真实"的地方（例如计时数据解析不到 →
 // 延迟样本永远为空；包数向下取整 → 实测码率比目标低 25%），所以值得单独钉住。
 package loadtest
 
 import (
 	"testing"
-
-	"easylive-api/sfu"
+	"time"
 )
 
 const sampleSDP = `v=0
@@ -34,17 +33,22 @@ func TestPayloadTypeFromSDP(t *testing.T) {
 	}
 }
 
-func TestExtIDFromSDP(t *testing.T) {
-	if id := extIDFromSDP(sampleSDP, sfu.LatencyExtensionURI); id != 1 {
-		t.Fatalf("延迟扩展应为 1，实际 %d", id)
+func TestLatencyPayload(t *testing.T) {
+	payload := make([]byte, 32)
+	stampPayload(payload, time.Second)
+	if d, ok := packetLatency(payload, time.Second+150*time.Microsecond); !ok || d != 150*time.Microsecond {
+		t.Fatalf("got %s, ok=%v", d, ok)
 	}
-	if id := extIDFromSDP(sampleSDP, "urn:not-negotiated"); id != 0 {
-		t.Fatalf("未协商的扩展应返回 0，实际 %d", id)
+	if _, ok := packetLatency(payload, time.Millisecond); ok {
+		t.Error("accepted a future timestamp")
 	}
-	// 带方向后缀的形式（a=extmap:3/sendonly uri）也要能解析
-	withDir := "a=extmap:3/sendonly urn:easylive:send-timestamp\r\n"
-	if id := extIDFromSDP(withDir, sfu.LatencyExtensionURI); id != 3 {
-		t.Fatalf("带方向后缀时应解析为 3，实际 %d", id)
+	payload[0] ^= 1
+	if _, ok := packetLatency(payload, time.Second); ok {
+		t.Error("accepted another clock domain")
+	}
+	stampPayload(payload[:15], time.Second)
+	if _, ok := packetLatency(payload[:15], time.Second); ok {
+		t.Error("accepted a short payload")
 	}
 }
 
