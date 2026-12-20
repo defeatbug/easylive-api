@@ -58,6 +58,9 @@ func (s *Server) allowedRooms(c *fiber.Ctx, acc recordingAccess) (map[string]boo
 	if acc.all {
 		return nil, nil
 	}
+	if s.st == nil {
+		return nil, fmt.Errorf("数据层不可用")
+	}
 	rooms, err := s.st.RoomsByOwner(c.UserContext(), acc.owner, 200)
 	if err != nil {
 		return nil, err
@@ -126,7 +129,8 @@ func (s *Server) handleDownloadRecording(c *fiber.Ctx) error {
 	if !acc.ok {
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "需要登录（或有效的 X-API-Key）"})
 	}
-	if s.st == nil {
+	// 只有按会议归属过滤时才需要数据库，访问范围与列表保持一致。
+	if !acc.all && s.st == nil {
 		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "数据层不可用"})
 	}
 	rec := s.manager.Recording()

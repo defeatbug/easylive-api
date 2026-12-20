@@ -77,10 +77,27 @@ func (m *Manager) Dir() string { return m.dir }
 
 // Open 为一条轨道创建落盘文件。文件名包含房间/参与者/来源与时间戳，便于事后定位。
 func (m *Manager) Open(roomID, participantID, source string, c Codec) (*Writer, error) {
+	return m.open(roomID, "", participantID, source, c)
+}
+
+// OpenForSession 在登记写入器的同一把锁内核对会话，防止迟到的轨道写入根目录或下一场录制。
+func (m *Manager) OpenForSession(roomID, sessionID, participantID, source string, c Codec) (*Writer, error) {
+	if sessionID == "" {
+		return nil, fmt.Errorf("缺少录制会话")
+	}
+	return m.open(roomID, sessionID, participantID, source, c)
+}
+
+func (m *Manager) open(roomID, sessionID, participantID, source string, c Codec) (*Writer, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
 		return nil, fmt.Errorf("录制已停止")
+	}
+	if sessionID != "" {
+		if s := m.sessions[roomID]; s == nil || s.stopping || s.ID != sessionID {
+			return nil, fmt.Errorf("录制会话已变更")
+		}
 	}
 	dir := m.dir
 	if d, ok := m.sessionDirs[roomID]; ok {
@@ -213,9 +230,6 @@ type Writer struct {
 
 	// 时长统计：用 RTP 时间戳的跨度换算，不需要额外解码
 	clockRate uint32
-	firstTS   uint32
-	lastTS    uint32
-	haveTS    bool
 
 	// onClosed 在文件收尾后被调用，用于把真实统计刷进会话清单
 	onClosed func(frames, dropped, corrupt uint64, dur time.Duration)
@@ -313,8 +327,15 @@ func (w *Writer) run() {
 			dup = w.ivf.DuplicatePackets()
 		}
 		var dur time.Duration
-		if w.haveTS && w.clockRate > 0 {
-			dur = time.Duration(float64(w.lastTS-w.firstTS)/float64(w.clockRate)*1000) * time.Millisecond
+		if w.clockRate > 0 {
+			var ticks uint64
+			if w.ivf != nil {
+				ticks = w.ivf.timeline.ticks
+			}
+			if w.ogg != nil {
+				ticks = w.ogg.timeline.ticks
+			}
+			dur = time.Duration(ticks*1000/uint64(w.clockRate)) * time.Millisecond
 		}
 		logf("录制结束 file=%s 帧=%d 队列丢弃=%d 缺包丢帧=%d 重复包去重=%d 时长=%s 编码=%s",
 			filepath.Base(w.path), frames, dropped, corrupt, dup, dur.Round(time.Millisecond), w.codec)
@@ -350,10 +371,6 @@ func (w *Writer) run() {
 // writePacket 处理一个包；返回 false 表示发生不可恢复的写入错误，写协程应退出。
 func (w *Writer) writePacket(pkt *rtp.Packet) bool {
 	var err error
-	if !w.haveTS {
-		w.firstTS, w.haveTS = pkt.Timestamp, true
-	}
-	w.lastTS = pkt.Timestamp
 	if w.dump != nil {
 		w.dump.write(pkt) // 原始包先落盘，供离线复盘
 	}
@@ -365,8 +382,12 @@ func (w *Writer) writePacket(pkt *rtp.Packet) bool {
 		if len(pkt.Payload) == 0 {
 			return true
 		}
-		w.ogg.WritePacket(pkt.Payload, pkt.Timestamp)
-		err = nil
+		if !w.ogg.WritePacket(pkt.Payload, pkt.Timestamp) {
+			if w.ogg.err == nil {
+				return true
+			} // 迟到或重复的包
+			err = w.ogg.err
+		}
 	default:
 		return true
 	}

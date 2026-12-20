@@ -104,7 +104,7 @@ func TestIVFHeaderAndFrames(t *testing.T) {
 	if got := binary.LittleEndian.Uint32(raw[32:36]); got != uint32(len(vp8Keyframe(640, 360, 30))) {
 		t.Fatalf("第一帧长度记录不正确: %d", got)
 	}
-	// PTS 从 0 起算（见 IVFWriter.baseTS 的注释：原始 RTP 时间戳会让转封装溢出）
+	// PTS 从 0 起算（只从真正写出的第一帧起算）
 	if got := binary.LittleEndian.Uint64(raw[36:44]); got != 0 {
 		t.Fatalf("第一帧 PTS 应为 0，实际 %d", got)
 	}
@@ -453,5 +453,44 @@ func TestRealCaptureRegression(t *testing.T) {
 	}
 	if stderr.Len() > 0 {
 		t.Fatalf("ffmpeg 报告了解码错误（说明帧装配仍有问题）:\n%s", stderr.String())
+	}
+}
+
+// 初始 RTP 时间戳随机，短会议也可能越过 uint32 边界。
+func TestIVFTimeWrapAndReorder(t *testing.T) {
+	var buf bytes.Buffer
+	v := &IVFWriter{w: &buf}
+	base := ^uint32(0) - 1499
+	for i, offset := range []uint32{0, 3000, 3000, 1500, 6000} {
+		frame := vp8Interframe(24)
+		if i == 0 {
+			frame = vp8Keyframe(640, 360, 24)
+		}
+		if err := v.WritePacket(rtpPacket(frame, base+offset, true)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if v.Frames() != 3 || v.outOfOrder != 2 {
+		t.Fatalf("frames=%d outOfOrder=%d", v.Frames(), v.outOfOrder)
+	}
+	data := buf.Bytes()[32:]
+	for _, expected := range []uint64{0, 3000, 6000} {
+		if pts := binary.LittleEndian.Uint64(data[4:12]); pts != expected {
+			t.Fatalf("pts=%d want %d", pts, expected)
+		}
+		data = data[12+binary.LittleEndian.Uint32(data[:4]):]
+	}
+}
+
+func TestOpusLongRecordingTimeline(t *testing.T) {
+	var buf bytes.Buffer
+	o := newOggWriter(&buf, 2, 123)
+	// 跨过一个完整时钟周期，期间包含重复包和迟到的包。
+	for _, ts := range []uint32{0, 1 << 30, 2 << 30, 3 << 30, 960, 960, 0, 1920} {
+		o.WritePacket([]byte{0xf8, 0xff, 0xfe}, ts)
+	}
+	want := uint64(1<<32) + 1920 + uint64(o.preSkip) + opusFrameSamples
+	if o.granule != want || len(o.buf) != 6 {
+		t.Fatalf("granule=%d want=%d packets=%d", o.granule, want, len(o.buf))
 	}
 }

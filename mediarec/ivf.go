@@ -51,16 +51,7 @@ type IVFWriter struct {
 	duplicates      uint64 // 帧内重复包数（可观测）
 	orphanFragments uint64 // 起始分片已丢、只剩中间残片而被丢弃的包数（可观测）
 	outOfOrder      uint64 // 时间戳倒退而被丢弃的整帧数（可观测）
-	lastPTS         uint32
-	havePTS         bool
-	// baseTS 是**第一个真正写出的帧**的 RTP 时间戳；写入的 PTS 一律减去它，从 0 起算。
-	//
-	// 为什么必须归零：RTP 时间戳是随机的 32 位值（实测约 1.09e9），IVF 时间基是 1/90000，
-	// 于是 PTS 约 3.6 小时；再转封装成 WebM/MP4（毫秒时间基）会**溢出**，
-	// 表现为合流后时长为 9223372036854 这种垃圾值。归零只改起点、不改帧间隔，
-	// 所以节奏与总时长都不受影响。
-	baseTS   uint32
-	haveBase bool
+	timeline        rtpTimeline
 	// VP8 分片重组：一帧可能被拆成多个 RTP 包，靠 marker 位判断结束。
 	depay    codecs.VP8Packet
 	frameBuf []byte
@@ -161,17 +152,6 @@ func (v *IVFWriter) WritePacket(pkt *rtp.Packet) error {
 		return nil
 	}
 
-	// 时间戳倒退的整帧丢弃。
-	// 真实链路上会有帧起始包乱序到达（15 秒里 2 次），若照写会让 PTS 倒退，
-	// ffmpeg 报 "non monotonically increasing dts" 并可能丢帧。
-	// 这类帧内容虽完整，但保持时间线单调更重要——代价约 0.7%。
-	// 必须**严格**递增：相等也会被 ffmpeg 判为 non monotonic dts 并告警
-	if v.havePTS && v.frameTS <= v.lastPTS {
-		v.outOfOrder++
-		return nil
-	}
-	v.lastPTS, v.havePTS = v.frameTS, true
-
 	isKey := len(v.frameBuf) >= 10 && v.frameBuf[0]&0x01 == 0
 	if !v.seenKeyframe {
 		if !isKey {
@@ -189,17 +169,14 @@ func (v *IVFWriter) WritePacket(pkt *rtp.Packet) error {
 		}
 	}
 
-	// 注意：这里曾尝试把"倒退/跳变"的时间戳钳制成单调递增，但实测 393 帧里触发了 391 次，
-	// 说明触发条件本身就没被理解清楚（比原问题更糟）。已撤下，改由后续专门的排查解决：
-	// 需要先把一条轨道的原始 RTP 落盘做离线分析，弄清浏览器侧时间戳的真实推进方式。
-	// 当前行为：原样写入 RTP 的 90kHz 时间戳。
-	ts := v.frameTS
-	if !v.haveBase {
-		v.baseTS, v.haveBase = ts, true
+	// 只从第一个真正写出的关键帧开始计时。乱序或重复的整帧不能使 PTS 回退。
+	if !v.timeline.advance(v.frameTS) {
+		v.outOfOrder++
+		return nil
 	}
 	rec := make([]byte, 12)
 	binary.LittleEndian.PutUint32(rec[0:4], uint32(len(v.frameBuf)))
-	binary.LittleEndian.PutUint64(rec[4:12], uint64(ts-v.baseTS))
+	binary.LittleEndian.PutUint64(rec[4:12], v.timeline.ticks)
 	if _, err := v.w.Write(rec); err != nil {
 		return err
 	}

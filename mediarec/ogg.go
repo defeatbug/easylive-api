@@ -18,11 +18,10 @@ type oggWriter struct {
 	buf     [][]byte
 	granule uint64
 
-	preSkip   uint16
-	channels  uint8
-	firstTS   uint32
-	haveFirst bool
-	sentHead  bool
+	preSkip  uint16
+	channels uint8
+	timeline rtpTimeline
+	sentHead bool
 
 	pageSeq uint32
 	err     error
@@ -61,21 +60,19 @@ func newOggWriter(w io.Writer, channels uint8, serial uint32) *oggWriter {
 }
 
 // WritePacket 收集一个 Opus 包；攒够一页或超时（Flush）时落页。
-func (o *oggWriter) WritePacket(pkt []byte, ts uint32) {
-	if o.err != nil {
-		return
+func (o *oggWriter) WritePacket(pkt []byte, ts uint32) bool {
+	if o.err != nil || !o.timeline.advance(ts) {
+		return false
 	}
-	if !o.haveFirst {
-		o.firstTS, o.haveFirst = ts, true
-	}
-	// granule 是"到这一包结束为止的总样本数"，用 RTP 时间戳差直接换算（48kHz 时钟）
-	o.granule = uint64(ts-o.firstTS) + uint64(o.preSkip) + opusFrameSamples
+	// granule 表示到这一包结束的累计样本数。
+	o.granule = o.timeline.ticks + uint64(o.preSkip) + opusFrameSamples
 	cp := make([]byte, len(pkt))
 	copy(cp, pkt)
 	o.buf = append(o.buf, cp)
 	if len(o.buf) >= oggMaxPerPage {
 		o.Flush()
 	}
+	return o.err == nil
 }
 
 // Flush 把已攒的包写成一个数据页。

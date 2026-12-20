@@ -159,3 +159,32 @@ func TestStopWithoutStart(t *testing.T) {
 		t.Fatalf("空目录应列出 0 个会话，实际 %d err=%v", len(list), err)
 	}
 }
+
+func TestSessionRejectsLateWriter(t *testing.T) {
+	m, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.CloseAll()
+	session, err := m.StartSession("room", "host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := func() error {
+		_, err := m.OpenForSession("room", session.ID, "alice", "microphone", Codec{Name: "opus", ClockRate: 48000})
+		return err
+	}
+	if err := open(); err != nil {
+		t.Fatal(err)
+	}
+	m.StopSession("room")
+	if open() == nil || m.Active() != 0 {
+		t.Fatal("session was stopped")
+	}
+	if _, err := m.StartSession("room", "host"); err != nil {
+		t.Fatal(err)
+	}
+	if open() == nil || m.Active() != 0 {
+		t.Fatal("old writer entered a new session")
+	}
+}

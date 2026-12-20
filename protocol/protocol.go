@@ -190,9 +190,9 @@ type Message struct {
 	// 在界面上被藏掉。让服务端把生效权限说清楚，界面就不必猜。
 	Grants *auth.VideoGrant `json:"grants,omitempty"`
 	// Source 声明本次 publish 协商新增媒体的来源：camera / screen / microphone。
-	// 说明：浏览器不允许自定义 MediaStream id（msid），因此无法只靠 SDP 区分摄像头与屏幕，
-	// 这里用"本次协商声明的来源"来标注；更严谨的做法是自定义 RTP 头扩展（可作为后续工作）。
-	Source string `json:"source,omitempty"`
+	// 新客户端同时提交屏幕流 ID，以区分同一次协商中的麦克风、系统音频与画面。
+	Source         string `json:"source,omitempty"`
+	ScreenStreamID string `json:"screenStreamId,omitempty"` // 共享的音视频共用的 MSID
 
 	// ---- 服务端载荷 ----
 	SessionID     string        `json:"sessionId,omitempty"`

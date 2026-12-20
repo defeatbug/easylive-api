@@ -85,14 +85,27 @@ func (m *Manager) StartRecording(roomID, startedBy string) (*mediarec.Session, e
 	if rec == nil {
 		return nil, ErrRecordingDisabled
 	}
+	r, ok := m.Get(roomID)
+	if ok {
+		r.recordMu.Lock()
+		defer r.recordMu.Unlock()
+		if current, found := m.Get(roomID); !found || current != r {
+			return nil, fmt.Errorf("房间已回收")
+		}
+	}
 	if rec.Recording(roomID) {
 		return rec.CurrentSession(roomID), nil // 本房间已在录：幂等
+	}
+	if ok {
+		if err := r.checkRecordingCodecs(); err != nil {
+			return nil, err
+		}
 	}
 	sess, err := rec.StartSession(roomID, startedBy)
 	if err != nil {
 		return nil, err
 	}
-	if r, ok := m.Get(roomID); ok {
+	if ok {
 		r.attachRecorders()
 	}
 	return sess, nil
@@ -105,6 +118,8 @@ func (m *Manager) StartRecording(roomID, startedBy string) (*mediarec.Session, e
 func (m *Manager) StopRecording(roomID string) *mediarec.Session {
 	// 先把该房间的写入器摘掉，再收会话：让每条轨道在清单落盘前完成收尾
 	if r, ok := m.Get(roomID); ok {
+		r.recordMu.Lock()
+		defer r.recordMu.Unlock()
 		r.detachRecorders()
 	}
 	if rec := m.Recording(); rec != nil {
@@ -121,50 +136,69 @@ func (m *Manager) RecordingSession(roomID string) *mediarec.Session {
 	return nil
 }
 
-// attachRecorders 给房间里已经在发布的每条轨道挂上录制写入器。
-func (r *Room) attachRecorders() {
-	rec := r.manager.Recording()
-	if rec == nil || !rec.Recording(r.ID) {
-		return
+func recordingCodec(mime string) (string, error) {
+	switch strings.ToLower(mime) {
+	case "video/vp8":
+		return "VP8", nil
+	case "audio/opus":
+		return "opus", nil
+	default:
+		return "", fmt.Errorf("录制不支持 %s，请使用 VP8 视频和 Opus 音频", mime)
 	}
+}
+
+func (r *Room) recordingTracks() []*PublishedTrack {
 	r.mu.RLock()
+	defer r.mu.RUnlock()
 	tracks := make([]*PublishedTrack, 0, len(r.tracks))
 	for _, t := range r.tracks {
-		tracks = append(tracks, t)
+		if t.remote != nil {
+			tracks = append(tracks, t)
+		}
 	}
-	r.mu.RUnlock()
-	for _, t := range tracks {
-		if t.recording() {
-			continue
+	return tracks
+}
+
+func (r *Room) checkRecordingCodecs() error {
+	for _, t := range r.recordingTracks() {
+		if _, err := recordingCodec(t.remote.Codec().MimeType); err != nil {
+			return err
 		}
-		// 虚拟轨道（AI 助手的语音）没有远端：它的 RTP 是服务端自己生成的，
-		// t.remote 为 nil。这里必须跳过，否则下面取 PayloadType/SSRC 直接 nil 解引用 panic。
-		// 曾经的表现是：房间里用过一次 @AI 之后，任何人点"开始录制"都会把自己的连接打断。
-		if t.remote == nil {
-			log.Printf("sfu: 跳过虚拟轨道（无远端，不落盘）track=%s", t.info.ID)
-			continue
-		}
-		codec := mediarec.Codec{
-			Name: "VP8", ClockRate: 90000,
-			PayloadType: uint8(t.remote.PayloadType()), SSRC: uint32(t.remote.SSRC()),
-		}
-		if t.info.Kind == protocol.KindAudio {
-			codec = mediarec.Codec{
-				Name: "opus", ClockRate: 48000,
-				PayloadType: uint8(t.remote.PayloadType()), SSRC: uint32(t.remote.SSRC()),
-			}
-		}
-		w, err := rec.Open(r.ID, t.info.PublisherID, t.info.Source, codec)
-		if err != nil {
-			log.Printf("sfu: 中途开始录制时挂载轨道失败 track=%s: %v", t.info.ID, err)
-			continue
-		}
-		t.attachRecorder(w)
-		// 主动索要一个关键帧：录制器要等第一个关键帧才开始写文件，
-		// 不请求的话"开始录制"之后可能好几秒里文件都是 0 字节（真人实测踩到过）。
-		// 这与"新订阅者上线要回 PLI"是同一个道理。
+	}
+	return nil
+}
+
+// 调用方持有 recordMu。中途开始录制和录制中新发布的轨道走同一路径。
+func (r *Room) attachRecorders() {
+	for _, t := range r.recordingTracks() {
+		r.attachRecorder(t)
+	}
+}
+
+func (r *Room) attachRecorder(t *PublishedTrack) {
+	rec := r.manager.Recording()
+	if rec == nil || t.remote == nil || t.recording() {
+		return
+	}
+	session := rec.CurrentSession(r.ID)
+	if session == nil {
+		return
+	}
+	mime := t.remote.Codec()
+	name, err := recordingCodec(mime.MimeType)
+	if err != nil {
+		log.Printf("sfu: 跳过录制 track=%s: %v", t.info.ID, err)
+		return
+	}
+	codec := mediarec.Codec{Name: name, ClockRate: mime.ClockRate, PayloadType: uint8(t.remote.PayloadType()), SSRC: uint32(t.remote.SSRC())}
+	w, err := rec.OpenForSession(r.ID, session.ID, t.info.PublisherID, t.info.Source, codec)
+	if err != nil {
+		log.Printf("sfu: 挂载录制失败 track=%s: %v", t.info.ID, err)
+		return
+	}
+	t.attachRecorder(w)
+	if t.info.Kind == protocol.KindVideo {
 		t.RequestKeyframe()
-		log.Printf("sfu: 录制已挂载 track=%s（中途开始）→ %s", t.info.ID, w.Path())
 	}
 }
 
@@ -288,6 +322,7 @@ func (m *Manager) remove(r *Room) {
 	// 房间没了就没人可录：**自动收尾这个房间**的会话。
 	// 必须放在解锁之后——StopRecording 自己也要拿 m.mu，锁内调用会死锁。
 	// 只收本房间：其他房间正在进行的录制不能因为这里回收空房间而被停掉。
+	r.recordMu.Lock()
 	if rec := m.Recording(); rec != nil && rec.Recording(roomID) {
 		if sess := rec.CurrentSession(roomID); sess != nil {
 			m.StopRecording(roomID)
@@ -295,6 +330,7 @@ func (m *Manager) remove(r *Room) {
 		}
 	}
 
+	r.recordMu.Unlock()
 	// 通知上层：这个房间没了。同样放在解锁之后（回调可能反过来调 Manager 的方法）。
 	m.mu.RLock()
 	onRemoved := m.onRoomRemoved
@@ -510,6 +546,7 @@ type Room struct {
 	ID        string
 	CreatedAt time.Time
 	manager   *Manager
+	recordMu  sync.Mutex // 同一房间内串行处理开始、停止和新轨道挂载
 
 	mu            sync.RWMutex
 	removed       bool // 在 r.mu 内与 Join 互斥，旧引用不能再次接收参与者
@@ -879,6 +916,7 @@ func (r *Room) Resume(participantID string, n Notifier, resetMedia bool) (*Parti
 	// 媒体面已死的重连：清掉旧轨道（保留身份），客户端随后用新连接重新发布。
 	stale := make([]*PublishedTrack, 0, 4)
 	if resetMedia {
+		delete(r.subscriptions, participantID)
 		for id, t := range r.tracks {
 			if t.info.PublisherID == participantID {
 				delete(r.tracks, id)
@@ -899,6 +937,7 @@ func (r *Room) Resume(participantID string, n Notifier, resetMedia bool) (*Parti
 		for _, t := range stale {
 			log.Printf("sfu: 重连清理旧轨道 room=%s track=%s（客户端将重新发布）", r.ID, t.info.ID)
 			for _, o := range others {
+				o.dropSubscription(t.info.ID)
 				o.NotifyTo(&protocol.Message{Type: protocol.TypeTrackUnpublished, TrackID: t.info.ID})
 			}
 			// 同 finishLeave：这条路径绕过了 removeTrack，必须显式通知钩子，
@@ -997,6 +1036,7 @@ func (r *Room) finishLeave(participantID string, p *Participant, removed []*Publ
 	for _, t := range removed {
 		log.Printf("sfu: 轨道下线 room=%s track=%s 原因=参与者离会", r.ID, t.info.ID)
 		for _, o := range others {
+			o.dropSubscription(t.info.ID)
 			o.NotifyTo(&protocol.Message{Type: protocol.TypeTrackUnpublished, TrackID: t.info.ID})
 		}
 		// 必须显式触发轨道下线钩子（AI 转写器靠它 detach）：
@@ -1017,12 +1057,19 @@ func (r *Room) finishLeave(participantID string, p *Participant, removed []*Publ
 // 才能在结束屏幕共享时发 unpublish 把它撤下来。
 func (r *Room) onTrackPublished(publisher *Participant, track *PublishedTrack) {
 	track.onEnd = r.onTrackEnded
-
+	r.recordMu.Lock()
 	r.mu.Lock()
+	if r.participants[publisher.ID] != publisher || publisher.currentPubPC() != track.pubPC {
+		r.mu.Unlock()
+		r.recordMu.Unlock()
+		return
+	}
 	r.tracks[track.info.ID] = track
 	targets := r.allLocked()
 	r.mu.Unlock()
 
+	r.attachRecorder(track)
+	r.recordMu.Unlock()
 	log.Printf("sfu: 轨道发布 room=%s track=%s kind=%s source=%s", r.ID, track.info.ID, track.info.Kind, track.info.Source)
 	for _, p := range targets {
 		p.NotifyTo(&protocol.Message{Type: protocol.TypeTrackPublished, Track: track.Info()})
@@ -1066,9 +1113,17 @@ func (r *Room) removeTrack(trackID, reason string) {
 	targets := r.allLocked()
 	r.mu.Unlock()
 
+	if w := track.detachRecorder(); w != nil {
+		_ = w.Close()
+	}
 	log.Printf("sfu: 轨道下线 room=%s track=%s publisher=%s kind=%s source=%s 原因=%s",
 		r.ID, trackID, track.info.PublisherID, track.info.Kind, track.info.Source, reason)
 	for _, p := range targets {
+		if p.ID == track.info.PublisherID {
+			p.removePublishedTrack(trackID)
+		} else {
+			p.dropSubscription(trackID)
+		}
 		p.NotifyTo(&protocol.Message{Type: protocol.TypeTrackUnpublished, TrackID: trackID})
 	}
 	r.emitTrackEvent(track, false)
@@ -1095,6 +1150,11 @@ func (r *Room) Subscribe(subscriberID, trackID string) (string, error) {
 	}
 
 	r.mu.Lock()
+	if r.tracks[trackID] != track || r.participants[subscriberID] != sub {
+		r.mu.Unlock()
+		sub.dropSubscription(trackID)
+		return offer, nil // offer 已生成，仍需客户端回 answer 让连接回到 stable
+	}
 	if r.subscriptions[subscriberID] == nil {
 		r.subscriptions[subscriberID] = make(map[string]bool)
 	}
@@ -1162,7 +1222,7 @@ func (r *Room) requestKeyframesFor(participantID string) {
 	set := r.subscriptions[participantID]
 	tracks := make([]*PublishedTrack, 0, len(set))
 	for id := range set {
-		if t, ok := r.tracks[id]; ok {
+		if t, ok := r.tracks[id]; ok && t.info.Kind == protocol.KindVideo {
 			tracks = append(tracks, t)
 		}
 	}

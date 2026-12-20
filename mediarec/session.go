@@ -97,7 +97,7 @@ func (m *Manager) StartSession(roomID, startedBy string) (*Session, error) {
 func (m *Manager) StopSession(roomID string) *Session {
 	m.mu.Lock()
 	s := m.sessions[roomID]
-	if s == nil {
+	if s == nil || s.stopping {
 		m.mu.Unlock()
 		return nil
 	}

@@ -373,65 +373,67 @@ func (t *PublishedTrack) Pump() {
 		if err != nil {
 			return // 发布者取消发布、连接关闭或出错
 		}
-		t.packets.Add(1)
-		t.bytes.Add(uint64(len(pkt.Payload)))
+		t.forwardPacket(pkt)
+	}
+}
 
-		// 录制：在**转发之前**落盘，录到的是"发布者实际发出的内容"。
-		// 它挂在热路径上，所以 Write 必须是非阻塞的（队列满则丢帧并计数）。
-		if w := t.rec.Load(); w != nil {
-			w.Write(pkt)
+func (t *PublishedTrack) forwardPacket(pkt *rtp.Packet) {
+	t.packets.Add(1)
+	t.bytes.Add(uint64(len(pkt.Payload)))
+
+	// 静音时仍要排空接收缓冲，但不能送往录制、转写、音量检测或订阅者。
+	if t.muted.Load() {
+		t.dropped.Add(1)
+		return
+	}
+
+	// 录制只接收未静音的媒体。
+	// 它挂在热路径上，所以 Write 必须是非阻塞的（队列满则丢帧并计数）。
+	if w := t.rec.Load(); w != nil {
+		w.Write(pkt)
+	}
+
+	// AI 转写：同样在转发之前分一份音频包（只挂音频轨道，由 ai 包按需挂载）。
+	// 与录制同一约束：Write 必须非阻塞。
+	t.aiMu.RLock()
+	sink := t.aiSink
+	t.aiMu.RUnlock()
+	if sink != nil {
+		sink.Write(pkt)
+	}
+
+	// 活跃说话人：顺手从包头扩展取电平，不额外读一遍包、不解码
+	if t.info.Kind == protocol.KindAudio {
+		t.observeAudioLevel(pkt)
+	}
+
+	// 转发前剥掉发布者带来的 RTP 头扩展。
+	//
+	// 为什么必须剥：**头扩展的 ID 是每条连接各自协商的**（同一个 urn 在发布者那边是 4、
+	// 到订阅者这边可能是 2）。Pion 的 TrackLocalStaticRTP 会重写 SSRC 与 PayloadType，
+	// 但**不会重写扩展 ID**；而 Chrome 在 BUNDLE 下是按 mid 扩展把包分配到 m-line 的，
+	// 收到 mid 对不上自己协商结果的包会**整包静默丢弃**。
+	//
+	// 症状极具迷惑性：订阅端传输层字节数一直涨（≈媒体速率），inbound-rtp 计数与
+	// framesDecoded 却始终为 0——"媒体到了但没被算作任何轨道"。真实浏览器订阅会中招，
+	// 而只按 SSRC 收包的合成客户端不会，所以早期测试全绿也发现不了。
+	//
+	// 服务端自己需要的信息（RFC 6464 音量）已经在上面读完，剥离不影响活跃说话人。
+	// 代价：订阅端拿不到 TWCC/abs-send-time，其接收侧带宽估计会退化——本项目服务端
+	// 不做拥塞控制，这个代价可以接受；要恢复则需要按订阅端重映射扩展 ID。
+	pkt.Header.Extension = false
+	pkt.Header.ExtensionProfile = 0
+	pkt.Header.Extensions = nil
+
+	// TrackLocalStaticRTP 会把包写给所有绑定的订阅者连接；没有订阅者时直接丢弃。
+	writeErr := t.local.WriteRTP(pkt)
+	if writeErr != nil {
+		// 注意：写入失败通常只是某个订阅者的 SRTP 尚未就绪（Pion 在未就绪时静默丢包），
+		// 绝不能因此退出循环——那会让这条轨道对所有人永久失效。
+		if n := t.writeFails.Add(1); n <= 3 {
+			log.Printf("sfu: 转发写入失败（忽略并继续）track=%s 第 %d 次: %v", t.info.ID, n, writeErr)
 		}
-
-		// AI 转写：同样在转发之前分一份音频包（只挂音频轨道，由 ai 包按需挂载）。
-		// 与录制同一约束：Write 必须非阻塞。
-		t.aiMu.RLock()
-		sink := t.aiSink
-		t.aiMu.RUnlock()
-		if sink != nil {
-			sink.Write(pkt)
-		}
-
-		// 活跃说话人：顺手从包头扩展取电平，不额外读一遍包、不解码
-		if t.info.Kind == protocol.KindAudio {
-			t.observeAudioLevel(pkt)
-		}
-
-		// 静音（自己静音或被主持人强制静音）：**继续读但不转发**。
-		// 继续读是必须的——不读会让 Pion 的接收缓冲堆积，恢复时反而更糟；
-		// 不转发则同时达到两个目的：对方听不见，且节省下行带宽。
-		if t.muted.Load() {
-			t.dropped.Add(1)
-			continue
-		}
-
-		// 转发前剥掉发布者带来的 RTP 头扩展。
-		//
-		// 为什么必须剥：**头扩展的 ID 是每条连接各自协商的**（同一个 urn 在发布者那边是 4、
-		// 到订阅者这边可能是 2）。Pion 的 TrackLocalStaticRTP 会重写 SSRC 与 PayloadType，
-		// 但**不会重写扩展 ID**；而 Chrome 在 BUNDLE 下是按 mid 扩展把包分配到 m-line 的，
-		// 收到 mid 对不上自己协商结果的包会**整包静默丢弃**。
-		//
-		// 症状极具迷惑性：订阅端传输层字节数一直涨（≈媒体速率），inbound-rtp 计数与
-		// framesDecoded 却始终为 0——"媒体到了但没被算作任何轨道"。真实浏览器订阅会中招，
-		// 而只按 SSRC 收包的合成客户端不会，所以早期测试全绿也发现不了。
-		//
-		// 服务端自己需要的信息（RFC 6464 音量）已经在上面读完，剥离不影响活跃说话人。
-		// 代价：订阅端拿不到 TWCC/abs-send-time，其接收侧带宽估计会退化——本项目服务端
-		// 不做拥塞控制，这个代价可以接受；要恢复则需要按订阅端重映射扩展 ID。
-		pkt.Header.Extension = false
-		pkt.Header.ExtensionProfile = 0
-		pkt.Header.Extensions = nil
-
-		// TrackLocalStaticRTP 会把包写给所有绑定的订阅者连接；没有订阅者时直接丢弃。
-		writeErr := t.local.WriteRTP(pkt)
-		if writeErr != nil {
-			// 注意：写入失败通常只是某个订阅者的 SRTP 尚未就绪（Pion 在未就绪时静默丢包），
-			// 绝不能因此退出循环——那会让这条轨道对所有人永久失效。
-			if n := t.writeFails.Add(1); n <= 3 {
-				log.Printf("sfu: 转发写入失败（忽略并继续）track=%s 第 %d 次: %v", t.info.ID, n, writeErr)
-			}
-			continue
-		}
+		return
 	}
 }
 

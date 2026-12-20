@@ -10,7 +10,6 @@ import (
 
 	"github.com/pion/webrtc/v4"
 
-	"easylive-api/mediarec"
 	"easylive-api/protocol"
 )
 
@@ -44,14 +43,16 @@ type Participant struct {
 	// 只有 `go test -race` 才抓得到，线上表现为"极小概率读到 nil 或半初始化指针"。
 	room atomic.Pointer[Room]
 
+	subMu     sync.Mutex // 串行修改订阅发送器和协商描述
 	mu        sync.RWMutex
 	pubPC     *webrtc.PeerConnection // 发布者连接：客户端 offer / 服务端 answer
 	subPC     *webrtc.PeerConnection // 订阅者连接：服务端 offer / 客户端 answer
 	published map[string]*PublishedTrack
 	// subSenders 记录订阅轨道在 sub 连接上的发送器（trackID -> 发送器），
 	// 用于 Unsubscribe 时只移除单条轨道并重协商，而不是关闭整条 sub 连接。
-	subSenders    map[string]*subSender
-	pendingSource string // 本次 publish 协商声明的媒体来源（见 protocol.Message.Source）
+	subSenders     map[string]*subSender
+	screenStreamID string
+	pendingSource  string // 本次 publish 协商声明的媒体来源（见 protocol.Message.Source）
 	// pendingCandidates 缓存"远端描述尚未就绪"时收到的 ICE 候选。
 	// 浏览器会在 setLocalDescription 后立刻开始 trickle，候选完全可能早于 publish/subscribe 到达；
 	// 直接丢弃会导致 ICE 只能靠对端反射候选兜底，表现为"局域网能通、公网偶发失败"。
@@ -213,12 +214,11 @@ func (p *Participant) roomRef() *Room { return p.room.Load() }
 //
 // 首次调用会创建 pub 连接；再次调用即为**重协商**（例如开始/停止屏幕共享，
 // 客户端在已有连接上 addTrack/removeTrack 后重新发 offer）。
-func (p *Participant) HandlePublishOffer(sdp, source string) (string, error) {
+func (p *Participant) HandlePublishOffer(sdp, source, screenStreamID string) (string, error) {
 	p.mu.Lock()
 	pc := p.pubPC
-	if source != "" {
-		p.pendingSource = source
-	}
+	p.screenStreamID = screenStreamID
+	p.pendingSource = source
 	p.mu.Unlock()
 
 	if pc == nil {
@@ -250,13 +250,23 @@ func (p *Participant) HandlePublishOffer(sdp, source string) (string, error) {
 	return pc.LocalDescription().SDP, nil
 }
 
-// takePendingSource 取走本次协商声明的来源（取走后清空，避免影响后续协商）。
-func (p *Participant) takePendingSource() string {
+// 屏幕画面和系统声音到达顺序不固定，按发布方的 MSID 归类。
+func (p *Participant) trackSource(streamID string, kind webrtc.RTPCodecType) string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	src := p.pendingSource
-	p.pendingSource = ""
-	return src
+	if p.screenStreamID != "" && streamID == p.screenStreamID {
+		return "screen"
+	}
+	if kind == webrtc.RTPCodecTypeAudio {
+		return "microphone"
+	}
+	// 兼容旧客户端：只有视频会消费单次来源提示。
+	if p.screenStreamID == "" && p.pendingSource == "screen" {
+		p.pendingSource = ""
+		p.screenStreamID = streamID
+		return "screen"
+	}
+	return "camera"
 }
 
 // currentPubPC / currentSubPC 在锁内读取"当前正在用的"连接。
@@ -292,13 +302,7 @@ func (p *Participant) createPubPC() (*webrtc.PeerConnection, error) {
 		// 不读的话发布端回来的 RR/SR/NACK 会一直堆在缓冲里（RTT 统计也不会有值）。
 		safeGo("rtcp-receiver/"+p.ID, func() { drainReceiverRTCP(receiver) })
 
-		// 来源判定：音频一律 microphone；视频用本次协商声明的 source（camera / screen）
-		source := p.takePendingSource()
-		if remote.Kind() == webrtc.RTPCodecTypeAudio {
-			source = "microphone"
-		} else if source == "" {
-			source = "camera"
-		}
+		source := p.trackSource(remote.StreamID(), remote.Kind())
 		track, err := p.addPublishedTrack(source, remote, pc)
 		if err != nil {
 			log.Printf("sfu: 登记轨道失败 participant=%s: %v", p.ID, err)
@@ -386,39 +390,11 @@ func (p *Participant) addPublishedTrack(source string, remote *webrtc.TrackRemot
 	if err != nil {
 		return nil, err
 	}
-	// 开启录制时，给视频轨挂一个落盘写入器（零转码：把已经在转发的 RTP 多写一份）。
-	// 音频要等 Ogg/Opus 封装实现（见 mediarec 包说明），当前只录视频轨。
-	// 只有**当前确实有一个录制会话在跑**才挂写入器：录制已经改成主持人运行时可启停，
-	// 光有 recorder（功能可用）不等于"现在正在录"。
-	room := p.roomRef()
-	if room != nil {
-		if rec := room.manager.Recording(); rec != nil && rec.Recording(room.ID) {
-			codec := mediarec.Codec{
-				Name:        "VP8",
-				ClockRate:   90000,
-				PayloadType: uint8(remote.PayloadType()),
-				SSRC:        uint32(remote.SSRC()),
-			}
-			if track.info.Kind == protocol.KindAudio {
-				codec = mediarec.Codec{
-					Name:        "opus",
-					ClockRate:   48000,
-					PayloadType: uint8(remote.PayloadType()),
-					SSRC:        uint32(remote.SSRC()),
-				}
-			}
-			w, werr := rec.Open(room.ID, p.ID, source, codec)
-			if werr != nil {
-				log.Printf("sfu: 开启录制失败 track=%s: %v", track.info.ID, werr)
-			} else {
-				track.attachRecorder(w)
-				// 录制器要等第一个关键帧才落盘，这里主动要一个，避免录制开头是空文件
-				track.RequestKeyframe()
-				log.Printf("sfu: 录制已开启 track=%s → %s", track.info.ID, w.Path())
-			}
-		}
-	}
 	p.mu.Lock()
+	if p.closed || pc != p.pubPC {
+		p.mu.Unlock()
+		return nil, fmt.Errorf("发布连接已变更")
+	}
 	p.published[track.info.ID] = track
 	p.mu.Unlock()
 	return track, nil
@@ -434,6 +410,8 @@ func (p *Participant) addPublishedTrack(source string, remote *webrtc.TrackRemot
 // 重复 AddTrack 会多加一条 m-line，并且把 subSenders 里的旧 sender 覆盖掉——
 // 旧 sender 从此永远无法 RemoveTrack，subscribers 计数也会漂移。
 func (p *Participant) Subscribe(track *PublishedTrack) (string, error) {
+	p.subMu.Lock()
+	defer p.subMu.Unlock()
 	// subSenders 是"已订阅"的权威记录，先查它（在 ensureSubPC 之前，
 	// 避免为一个重复订阅多建一条订阅连接）。
 	p.mu.Lock()
@@ -452,22 +430,29 @@ func (p *Participant) Subscribe(track *PublishedTrack) (string, error) {
 	st := &subSender{track: track}
 	sender, err := pc.AddTrack(wrapTrackLocal(track.Local(), track.info.ID, func(ssrc uint32) {
 		st.ssrc.Store(ssrc)
-		track.subscribers.Add(1)
-		st.bound.Store(true)
+		p.mu.Lock()
+		if p.subSenders[track.info.ID] == st && st.bound.CompareAndSwap(false, true) {
+			track.subscribers.Add(1)
+		}
+		p.mu.Unlock()
 	}))
 	if err != nil {
 		return "", fmt.Errorf("添加轨道到订阅连接失败: %w", err)
 	}
 	st.sender = sender
-	p.mu.Lock()
-	p.subSenders[track.info.ID] = st
-	p.mu.Unlock()
-	safeGo("rtcp-sender/"+p.ID, st.drainRTCP)
+	committed := false
+	defer func() {
+		if !committed {
+			_ = pc.RemoveTrack(sender)
+		}
+	}()
 
 	// 新订阅者需要立刻拿到关键帧，否则会黑屏到发布者下一个自然关键帧；
 	// 若轨道当前一个包都没有（屏幕画面静止等），NudgeKeyframe 会持续催几次。
-	track.RequestKeyframe()
-	track.NudgeKeyframe()
+	if track.info.Kind == protocol.KindVideo {
+		track.RequestKeyframe()
+		track.NudgeKeyframe()
+	}
 
 	offer, err := pc.CreateOffer(nil)
 	if err != nil {
@@ -476,6 +461,15 @@ func (p *Participant) Subscribe(track *PublishedTrack) (string, error) {
 	if err := pc.SetLocalDescription(offer); err != nil {
 		return "", fmt.Errorf("设置订阅本地描述失败: %w", err)
 	}
+	p.mu.Lock()
+	if p.subPC != pc || p.closed {
+		p.mu.Unlock()
+		return "", fmt.Errorf("订阅连接已重置")
+	}
+	p.subSenders[track.info.ID] = st
+	committed = true
+	p.mu.Unlock()
+	safeGo("rtcp-sender/"+p.ID, st.drainRTCP)
 	// 同样走 trickle（见 HandlePublishOffer 里的说明）：候选随后通过 candidate 消息补发
 	return pc.LocalDescription().SDP, nil
 }
@@ -484,6 +478,8 @@ func (p *Participant) Subscribe(track *PublishedTrack) (string, error) {
 // RTPSender 并重协商，不断整条 sub 连接——其余订阅不受影响。
 // 返回重协商的 offer SDP；空字符串表示无需重协商（调用方无需通知客户端）。
 func (p *Participant) Unsubscribe(trackID string) (string, error) {
+	p.subMu.Lock()
+	defer p.subMu.Unlock()
 	p.mu.Lock()
 	pc := p.subPC
 	st := p.subSenders[trackID]
@@ -496,11 +492,8 @@ func (p *Participant) Unsubscribe(trackID string) (string, error) {
 		return "", fmt.Errorf("从订阅连接移除轨道失败: %w", err)
 	}
 	p.mu.Lock()
-	delete(p.subSenders, trackID)
+	p.forgetSenderLocked(trackID)
 	p.mu.Unlock()
-	if st.bound.Load() {
-		st.track.subscribers.Add(-1)
-	}
 
 	// 重协商：让客户端用新的 offer 更新远端描述（m-line 减少一条）
 	offer, err := pc.CreateOffer(nil)
@@ -745,6 +738,35 @@ func (p *Participant) removePublishedTrack(trackID string) {
 	p.mu.Unlock()
 }
 
+func (p *Participant) forgetSenderLocked(id string) {
+	st := p.subSenders[id]
+	delete(p.subSenders, id)
+	if st != nil && st.bound.Swap(false) {
+		st.track.subscribers.Add(-1)
+	}
+}
+
+// 发布者撤回时无需另发 offer，下一次协商会携带更新的方向。
+func (p *Participant) dropSubscription(id string) {
+	p.subMu.Lock()
+	defer p.subMu.Unlock()
+	p.mu.Lock()
+	st, pc := p.subSenders[id], p.subPC
+	p.forgetSenderLocked(id)
+	p.mu.Unlock()
+	if pc != nil && st != nil && st.sender != nil {
+		if err := pc.RemoveTrack(st.sender); err != nil {
+			log.Printf("sfu: 清理订阅失败 track=%s: %v", id, err)
+		}
+	}
+}
+
+// 如果上次断线时 answer 丢失，复用旧的订阅连接会一直卡在 have-local-offer。
+func (p *Participant) PendingSubscription() bool {
+	pc := p.currentSubPC()
+	return pc != nil && pc.SignalingState() == webrtc.SignalingStateHaveLocalOffer
+}
+
 // ResetMedia 关闭两条连接并清空已发布轨道。
 // 用于"信令恢复了、但媒体面已经死了"的重连：身份保留，客户端随后用新连接重新发布。
 func (p *Participant) ResetMedia() {
@@ -752,8 +774,11 @@ func (p *Participant) ResetMedia() {
 	pub, sub := p.pubPC, p.subPC
 	p.pubPC, p.subPC = nil, nil
 	p.pubDC, p.outDC = nil, nil
+	p.screenStreamID, p.pendingSource = "", ""
 	p.published = make(map[string]*PublishedTrack)
-	p.subSenders = make(map[string]*subSender)
+	for id := range p.subSenders {
+		p.forgetSenderLocked(id)
+	}
 	p.pendingCandidates = make(map[string][]protocol.Candidate)
 	p.closed = false
 	p.mu.Unlock()
@@ -781,6 +806,10 @@ func (p *Participant) Close() {
 		return
 	}
 	p.closed = true
+	for id := range p.subSenders {
+		p.forgetSenderLocked(id)
+	}
+	clear(p.published)
 	pub, sub := p.pubPC, p.subPC
 	p.pubPC, p.subPC = nil, nil
 	p.mu.Unlock()

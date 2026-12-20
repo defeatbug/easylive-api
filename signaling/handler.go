@@ -255,7 +255,11 @@ func (h *Hub) tryResume(c *Client, msg *protocol.Message, claims *auth.Claims) b
 			return false
 		}
 	}
-	p, ok := room.Resume(entry.participantID, c, msg.ResetMedia)
+	reset := msg.ResetMedia
+	if prev, found := room.ParticipantByID(entry.participantID); found && prev.PendingSubscription() {
+		reset = true
+	}
+	p, ok := room.Resume(entry.participantID, c, reset)
 	if !ok {
 		return false
 	}
@@ -268,6 +272,7 @@ func (h *Hub) tryResume(c *Client, msg *protocol.Message, claims *auth.Claims) b
 		SessionID:     c.ID,
 		ParticipantID: entry.participantID,
 		Resumed:       true,
+		ResetMedia:    reset,
 		ResumeToken:   msg.ResumeToken,
 		Room:          room.State(),
 		Grants:        c.grants(),
@@ -302,7 +307,7 @@ func (h *Hub) handlePublish(c *Client, msg *protocol.Message) {
 		c.fail(msg, protocol.ErrBadRequest, "缺少 sdp")
 		return
 	}
-	answer, err := p.HandlePublishOffer(msg.SDP, msg.Source)
+	answer, err := p.HandlePublishOffer(msg.SDP, msg.Source, msg.ScreenStreamID)
 	if err != nil {
 		log.Printf("signaling: 处理 publish 失败 session=%s: %v", c.ID, err)
 		c.fail(msg, protocol.ErrInternal, err.Error())
